@@ -101,9 +101,16 @@ jobs:
           # Agent with mock provider, no keys/network
           agent = Agent(name="smoke", provider=MockLLMProvider(responses=["ok"]), instructions="hi")
           assert agent.run_sync("ping").raw_text == "ok"
-          # MCP server importable
+          # MCP server importable and answers a JSON-RPC request
+          import asyncio
           mcp = MCPServer(name="smoke-mcp")
-          assert mcp is not None
+          @mcp.tool()
+          def echo(text: str) -> str:
+              return text
+          listed, _ = asyncio.run(mcp.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+          assert [tool["name"] for tool in listed["result"]["tools"]] == ["echo"], listed
+          called, _ = asyncio.run(mcp.handle_message({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "echo", "arguments": {"text": "ok"}}}))
+          assert called["result"]["content"][0]["text"] == "ok", called
           # Zero runtime deps
           from importlib.metadata import requires
           required = [r for r in (requires("slowfw") or []) if "extra ==" not in r]
