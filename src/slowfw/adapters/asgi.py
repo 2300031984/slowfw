@@ -83,7 +83,6 @@ class ASGIAdapter:
         result = await self.app.dispatch(request, response, AsyncExecutor(loop), loop)
         await self._write(result, request, send)
 
-
     async def _websocket(
         self, scope: t.MutableMapping[str, t.Any], receive: Receive, send: Send
     ) -> None:
