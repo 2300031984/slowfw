@@ -280,7 +280,12 @@ class Agent:
             # Fallback to complete
             resp = await self._call_provider(messages, tool_schemas, response_format)
             if emit is not None:
-                await emit(AgentEvent(event="text_delta", data={"run_id": run_id, "step": step_num, "delta": resp.content}))
+                await emit(
+                    AgentEvent(
+                        event="text_delta",
+                        data={"run_id": run_id, "step": step_num, "delta": resp.content},
+                    )
+                )
             return resp
 
         content_parts: list[str] = []
@@ -291,7 +296,12 @@ class Agent:
             if chunk.delta:
                 content_parts.append(chunk.delta)
                 if emit is not None:
-                    await emit(AgentEvent(event="text_delta", data={"run_id": run_id, "step": step_num, "delta": chunk.delta}))
+                    await emit(
+                        AgentEvent(
+                            event="text_delta",
+                            data={"run_id": run_id, "step": step_num, "delta": chunk.delta},
+                        )
+                    )
             if chunk.tool_calls:
                 tool_calls.extend(chunk.tool_calls)
             if chunk.finish_reason:
@@ -300,6 +310,7 @@ class Agent:
                 usage = chunk.usage
 
         from ..ai.providers import LLMResponse, Usage
+
         full_content = "".join(content_parts)
         return LLMResponse(
             content=full_content,
@@ -346,7 +357,9 @@ class Agent:
 
         for step_num in range(1, self.max_steps + 1):
             step_start = time.perf_counter()
-            llm_resp = await self._stream_provider(messages, tool_schemas, response_format, emit=emit, run_id=run_id, step_num=step_num)
+            llm_resp = await self._stream_provider(
+                messages, tool_schemas, response_format, emit=emit, run_id=run_id, step_num=step_num
+            )
             try:
                 budget.record(llm_resp.usage)
             except LLMProviderError as exc:
