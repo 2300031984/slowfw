@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import logging
 import time
 import uuid
+
+from ..exceptions import ConfigurationError
+
+logger = logging.getLogger("slowfw.middleware.ratelimit")
 
 
 class RedisRateLimitStore:
@@ -14,31 +19,54 @@ class RedisRateLimitStore:
     """
 
     def __init__(
-        self, url: str = "redis://localhost:6379/0", *, prefix: str = "slowfw:rl:"
+        self,
+        url: str = "redis://localhost:6379/0",
+        *,
+        prefix: str = "slowfw:rl:",
+        timeout: float = 1.0,
     ) -> None:
+        if timeout <= 0:
+            raise ConfigurationError("RedisRateLimitStore timeout must be positive.")
         try:
             import redis as _redis  # type: ignore[import-not-found]
         except ImportError as exc:  # pragma: no cover - optional dep
-            raise RuntimeError(
-                "redis is required for RedisRateLimitStore; install with `pip install redis`"
+            raise ConfigurationError(
+                "redis is required for RedisRateLimitStore; install with "
+                '`pip install "slowfw[redis]"` or `pip install redis`.'
             ) from exc
-        self._client = _redis.from_url(url, decode_responses=True)
+        self._client = _redis.from_url(
+            url,
+            decode_responses=True,
+            socket_connect_timeout=timeout,
+            socket_timeout=timeout,
+        )
         self._prefix = prefix
 
     def hit(self, key: str, limit: int, window: float) -> tuple[int, float]:
         now = time.time()
         cutoff = now - window
-        redis_key = f"{self._prefix}{key}"
-        pipe = self._client.pipeline()
-        pipe.zremrangebyscore(redis_key, "-inf", cutoff)
+        # Include the window in the key so policies with different windows do
+        # not prune each other's history.
+        redis_key = f"{self._prefix}{key}:{window:g}"
         member = f"{now}:{uuid.uuid4().hex}"
-        pipe.zadd(redis_key, {member: now})
-        pipe.zcard(redis_key)
-        pipe.expire(redis_key, int(window) + 1)
-        results = pipe.execute()
-        count = int(results[2])
-        # seconds until oldest entry expires
-        oldest = self._client.zrange(redis_key, 0, 0, withscores=True)
+        try:
+            pipe = self._client.pipeline()
+            pipe.zremrangebyscore(redis_key, "-inf", cutoff)
+            pipe.zadd(redis_key, {member: now})
+            # Keep at most limit+1 entries per key: enough to detect over-limit
+            # requests without letting a burst exhaust Redis memory.
+            pipe.zremrangebyrank(redis_key, 0, -(limit + 2))
+            pipe.zcard(redis_key)
+            pipe.expire(redis_key, int(window) + 1)
+            results = pipe.execute()
+            count = int(results[3])
+            # seconds until oldest entry expires
+            oldest = self._client.zrange(redis_key, 0, 0, withscores=True)
+        except Exception as exc:
+            # Fail open with a clear log instead of returning HTTP 500 when
+            # Redis is unavailable; operators can monitor this warning.
+            logger.warning("Redis rate limit store unavailable; allowing request: %s", exc)
+            return 0, window
         if oldest:
             reset_in = window - (now - float(oldest[0][1]))
         else:
