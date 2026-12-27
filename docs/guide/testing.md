@@ -235,13 +235,18 @@ agent = Agent(
 
 result = agent.run_sync("Weather in Paris?")
 assert result.raw_text == "It is 21C in Paris"
-assert result.status == "ok"
+assert result.status == "completed"
 ```
 
 ### Typed output assertions
 
+Install the optional Pydantic extra first: `pip install "slowfw[pydantic]"`.
+
 ```python
 from pydantic import BaseModel
+
+from slowfw.ai.agent import Agent
+from slowfw.ai.providers import LLMResponse, MockLLMProvider
 
 class WeatherReport(BaseModel):
     city: str
@@ -264,9 +269,15 @@ assert result.output.city == "Paris"
 ### Denied approval
 
 ```python
-from slowfw.ai.agent import Agent, ToolCall
+from slowfw.ai.agent import Agent
+from slowfw.ai.providers import LLMResponse, MockLLMProvider, ToolCall
 
-provider = MockLLMProvider(responses=["Done"])
+provider = MockLLMProvider(responses=[
+    LLMResponse(
+        content="",
+        tool_calls=[ToolCall(id="c1", name="delete_file", arguments={"path": "a.txt"})],
+    ),
+])
 
 def deny_all(tc, tool):
     return False
@@ -277,6 +288,12 @@ agent = Agent(
     instructions="Help the user.",
     approval_hook=deny_all,
 )
+
+@agent.tool(require_approval=True)
+def delete_file(path: str) -> str:
+    """Delete a file."""
+    return f"deleted {path}"
+
 result = agent.run_sync("Do something risky")
 assert result.status in ("approval_required", "error")
 ```
