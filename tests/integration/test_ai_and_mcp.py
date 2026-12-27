@@ -447,9 +447,9 @@ class TestAgentRuntime:
         assert result.is_error is False
         assert result.content == "42"
 
-
     def test_memory_retention_zero_cap(self) -> None:
         from slowfw.ai.agent import InMemoryStore, Message
+
         store = InMemoryStore(max_messages=0)
         msgs = [Message(role="user", content=f"m{i}") for i in range(5)]
         store.save("s1", msgs)
@@ -457,6 +457,7 @@ class TestAgentRuntime:
 
     def test_memory_retention_bounded(self) -> None:
         from slowfw.ai.agent import InMemoryStore, Message
+
         store = InMemoryStore(max_messages=3)
         msgs = [Message(role="user", content=f"m{i}") for i in range(5)]
         store.save("s1", msgs)
@@ -466,6 +467,7 @@ class TestAgentRuntime:
 
     def test_memory_retention_clear(self) -> None:
         from slowfw.ai.agent import InMemoryStore, Message
+
         store = InMemoryStore(max_messages=10)
         store.save("s1", [Message(role="user", content="hi")])
         assert len(store.load("s1")) == 1
@@ -474,10 +476,15 @@ class TestAgentRuntime:
 
     def test_memory_retention_tool_call_turn(self) -> None:
         from slowfw.ai.agent import InMemoryStore, Message, ToolCall
+
         store = InMemoryStore(max_messages=4)
         msgs = [
             Message(role="user", content="weather?"),
-            Message(role="assistant", content="", tool_calls=[ToolCall(id="c1", name="get_temp", arguments={})]),
+            Message(
+                role="assistant",
+                content="",
+                tool_calls=[ToolCall(id="c1", name="get_temp", arguments={})],
+            ),
             Message(role="tool", content='{"temp": 21}', tool_call_id="c1"),
             Message(role="assistant", content="It is 21C"),
         ]
@@ -492,12 +499,12 @@ class TestAgentRuntime:
 
     def test_memory_retention_sessions_isolated(self) -> None:
         from slowfw.ai.agent import InMemoryStore, Message
+
         store = InMemoryStore(max_messages=10)
         store.save("s1", [Message(role="user", content="hello")])
         store.save("s2", [Message(role="user", content="world")])
         assert store.load("s1")[0].content == "hello"
         assert store.load("s2")[0].content == "world"
-
 
 
 class TestMCPServer:
