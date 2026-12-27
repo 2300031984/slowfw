@@ -5,9 +5,12 @@ from __future__ import annotations
 import typing as t
 import uuid
 
+from ..decorators import never_suspends
+from ..response import Response
 from .base import Middleware
 
 
+@never_suspends
 class TracingMiddleware(Middleware):
     """Attach a trace id to each request and expose it via response header."""
 
@@ -17,12 +20,13 @@ class TracingMiddleware(Middleware):
     async def dispatch(
         self, request: t.Any, response: t.Any, call_next: t.Callable[[], t.Any]
     ) -> t.Any:
-        trace_id = (
-            getattr(request, "state", {}).get("trace_id") if hasattr(request, "state") else None
-        )
-        if not trace_id:
+        state = getattr(request, "state", None)
+        trace_id = state.get("trace_id") if state is not None else None
+        if not isinstance(trace_id, str) or not trace_id:
             trace_id = uuid.uuid4().hex
-        if hasattr(request, "state"):
-            request.state.trace_id = trace_id
-        response.set(self.header, trace_id)
-        return await call_next()
+        if state is not None:
+            state.trace_id = trace_id
+        result = await call_next()
+        target = result if isinstance(result, Response) else response
+        target.set(self.header, trace_id)
+        return result
