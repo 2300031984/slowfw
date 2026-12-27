@@ -216,6 +216,9 @@ class MCPServer:
         #: Pending server-to-client notifications.
         self._notifications: list[dict[str, t.Any]] = []
         self._notification_lock = threading.Lock()
+        # Set once the server starts serving requests; registrations made
+        # before that are part of the initial listing and need no event.
+        self._serving = False
 
     # ------------------------------------------------------------ decorators
 
@@ -244,7 +247,7 @@ class MCPServer:
                     annotations=annotations,
                     container_tokens=tokens,
                 )
-                mounted = self._app is not None
+                mounted = self._app is not None and self._serving
             if mounted:
                 self.notify("notifications/tools/list_changed")
             return fn
@@ -255,7 +258,7 @@ class MCPServer:
         tokens = list(self._app.container._providers) if self._app is not None else ()
         with self._lock:
             registered = self.tools.register(item, container_tokens=tokens, **kwargs)
-            mounted = self._app is not None
+            mounted = self._app is not None and self._serving
         if mounted:
             self.notify("notifications/tools/list_changed")
         return registered
@@ -283,7 +286,7 @@ class MCPServer:
                 if any(existing.uri == uri for existing in self.resources):
                     raise ConfigurationError(f"Duplicate MCP resource URI {uri!r}.")
                 self.resources.append(res)
-                mounted = self._app is not None
+                mounted = self._app is not None and self._serving
             if mounted:
                 self.notify("notifications/resources/list_changed")
             return fn
@@ -305,7 +308,7 @@ class MCPServer:
                     raise ConfigurationError(f"Duplicate MCP prompt name {final_name!r}.")
                 doc = description if description is not None else (inspect.getdoc(fn) or "")
                 self.prompts[final_name] = MCPPrompt(name=final_name, handler=fn, description=doc)
-                mounted = self._app is not None
+                mounted = self._app is not None and self._serving
             if mounted:
                 self.notify("notifications/prompts/list_changed")
             return fn
@@ -643,6 +646,7 @@ class MCPServer:
         mcp = self
 
         async def mcp_post(req: Request, res: Response) -> Response:
+            mcp._serving = True
             if not mcp._origin_ok(req):
                 return res.status(403).json(
                     _jsonrpc_error(None, INVALID_REQUEST, "Origin not allowed")
@@ -687,6 +691,7 @@ class MCPServer:
             return res.json(reply, 200)
 
         async def mcp_get(req: Request, res: Response) -> Response:
+            mcp._serving = True
             if not mcp._origin_ok(req):
                 return res.status(403).text("Origin not allowed")
             headers = {"mcp-session-id": req.get("mcp-session-id") or ""}
@@ -790,6 +795,7 @@ class MCPServer:
         configure_logging("INFO", stream=sys.stderr)
         inp = stdin if stdin is not None else sys.stdin
         out = stdout if stdout is not None else sys.stdout
+        self._serving = True
 
         for line in inp:
             stripped = line.strip()
