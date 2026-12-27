@@ -477,6 +477,7 @@ class TestMCPServer:
 
         app.enable_ai_discovery("/llms.txt")
         return app
+
     def test_mcp_resource_prompt_schema_edge_cases(self, make_client) -> None:
         """URI template matching, optional/default prompt params, invalid args, error shape."""
         app = self._build_app()
@@ -535,7 +536,10 @@ class TestMCPServer:
                 "jsonrpc": "2.0",
                 "id": 14,
                 "method": "prompts/get",
-                "params": {"name": "review_prompt", "arguments": {"code": "x = 1", "focus": "perf"}},
+                "params": {
+                    "name": "review_prompt",
+                    "arguments": {"code": "x = 1", "focus": "perf"},
+                },
             },
         ).json()
         assert "perf" in prompt_focus["result"]["messages"][0]["content"]["text"]
@@ -573,11 +577,10 @@ class TestMCPServer:
         arg_names = [a["name"] for a in args]
         assert "code" in arg_names
         assert "focus" in arg_names
-        code_arg = [a for a in args if a["name"] == "code"][0]
+        code_arg = next(a for a in args if a["name"] == "code")
         assert code_arg["required"] is True
-        focus_arg = [a for a in args if a["name"] == "focus"][0]
+        focus_arg = next(a for a in args if a["name"] == "focus")
         assert focus_arg["required"] is False
-
 
     def test_mcp_streamable_http_full_lifecycle(self, make_client) -> None:
         app = self._build_app()
