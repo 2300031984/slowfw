@@ -905,7 +905,7 @@ class GeminiProvider:
                     metadata["gemini_thought_signature"] = signature
                 tool_calls.append(
                     ToolCall(
-                        id=str(fc.get("id") or f"call_{idx}"),
+                        id=str(fc.get("id") or ""),
                         name=str(fc.get("name", "")),
                         arguments=_safe_parse_json_dict(fc.get("args", {})),
                         metadata=metadata,
@@ -1087,7 +1087,7 @@ class GeminiProvider:
                                 call_metadata["gemini_thought_signature"] = signature
                             pending_calls.append(
                                 {
-                                    "id": str(fc.get("id") or f"call_{len(pending_calls)}"),
+                                    "id": str(fc.get("id") or ""),
                                     "name": str(fc.get("name", "")),
                                     "arguments": _safe_parse_json_dict(fc.get("args", {})),
                                     "metadata": call_metadata,
@@ -1128,6 +1128,11 @@ class GeminiProvider:
 
         except (TimeoutError, OSError, http.client.HTTPException) as exc:
             raise LLMProviderError(f"Gemini streaming read failed: {exc}") from exc
+        finally:
+            try:
+                resp.close()
+            except Exception:
+                pass
 
         if latest_usage is not None:
             yield LLMChunk(usage=latest_usage)
