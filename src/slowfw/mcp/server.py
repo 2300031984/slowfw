@@ -31,6 +31,7 @@ CLI-launched MCP servers).
 from __future__ import annotations
 
 import base64
+import copy
 import inspect
 import json
 import re
@@ -232,17 +233,19 @@ class MCPServer:
         tokens = list(self._app.container._providers) if self._app is not None else ()
 
         def decorator(fn: t.Callable[..., t.Any]) -> t.Callable[..., t.Any]:
-            self.tools.register(
-                fn,
-                name=name,
-                description=description,
-                tags=tags,
-                timeout=timeout,
-                require_approval=require_approval,
-                annotations=annotations,
-                container_tokens=tokens,
-            )
-            if self._app is not None:
+            with self._lock:
+                self.tools.register(
+                    fn,
+                    name=name,
+                    description=description,
+                    tags=tags,
+                    timeout=timeout,
+                    require_approval=require_approval,
+                    annotations=annotations,
+                    container_tokens=tokens,
+                )
+                mounted = self._app is not None
+            if mounted:
                 self.notify("notifications/tools/list_changed")
             return fn
 
@@ -250,7 +253,12 @@ class MCPServer:
 
     def register_tool(self, item: Tool | t.Callable[..., t.Any], **kwargs: t.Any) -> Tool:
         tokens = list(self._app.container._providers) if self._app is not None else ()
-        return self.tools.register(item, container_tokens=tokens, **kwargs)
+        with self._lock:
+            registered = self.tools.register(item, container_tokens=tokens, **kwargs)
+            mounted = self._app is not None
+        if mounted:
+            self.notify("notifications/tools/list_changed")
+        return registered
 
     def resource(
         self,
@@ -271,10 +279,12 @@ class MCPServer:
                 description=doc,
                 mime_type=mime_type,
             )
-            if any(existing.uri == uri for existing in self.resources):
-                raise ConfigurationError(f"Duplicate MCP resource URI {uri!r}.")
-            self.resources.append(res)
-            if self._app is not None:
+            with self._lock:
+                if any(existing.uri == uri for existing in self.resources):
+                    raise ConfigurationError(f"Duplicate MCP resource URI {uri!r}.")
+                self.resources.append(res)
+                mounted = self._app is not None
+            if mounted:
                 self.notify("notifications/resources/list_changed")
             return fn
 
@@ -290,11 +300,13 @@ class MCPServer:
 
         def decorator(fn: t.Callable[..., t.Any]) -> t.Callable[..., t.Any]:
             final_name = name or fn.__name__
-            if final_name in self.prompts:
-                raise ConfigurationError(f"Duplicate MCP prompt name {final_name!r}.")
-            doc = description if description is not None else (inspect.getdoc(fn) or "")
-            self.prompts[final_name] = MCPPrompt(name=final_name, handler=fn, description=doc)
-            if self._app is not None:
+            with self._lock:
+                if final_name in self.prompts:
+                    raise ConfigurationError(f"Duplicate MCP prompt name {final_name!r}.")
+                doc = description if description is not None else (inspect.getdoc(fn) or "")
+                self.prompts[final_name] = MCPPrompt(name=final_name, handler=fn, description=doc)
+                mounted = self._app is not None
+            if mounted:
                 self.notify("notifications/prompts/list_changed")
             return fn
 
@@ -310,7 +322,7 @@ class MCPServer:
         """Queue a server-to-client notification."""
         msg: dict[str, t.Any] = {"jsonrpc": "2.0", "method": method}
         if params is not None:
-            msg["params"] = params
+            msg["params"] = copy.deepcopy(params)
         with self._notification_lock:
             self._notifications.append(msg)
 
@@ -364,14 +376,15 @@ class MCPServer:
     # ---------------------------------------------------------- JSON-RPC core
 
     def capabilities(self) -> dict[str, t.Any]:
-        caps: dict[str, t.Any] = {"logging": {}}
-        if len(self.tools) > 0:
-            caps["tools"] = {"listChanged": False}
-        if self.resources:
-            caps["resources"] = {"subscribe": False, "listChanged": False}
-        if self.prompts:
-            caps["prompts"] = {"listChanged": False}
-        return caps
+        # Advertise list_changed for all three lists up front: tools,
+        # resources, and prompts can be registered after initialize, and
+        # clients only honour list_changed notifications they negotiated.
+        return {
+            "logging": {},
+            "tools": {"listChanged": True},
+            "resources": {"subscribe": False, "listChanged": True},
+            "prompts": {"listChanged": True},
+        }
 
     def server_info(self) -> dict[str, t.Any]:
         return {"name": self.name, "version": self.version}
@@ -622,6 +635,10 @@ class MCPServer:
         """Mount Streamable HTTP MCP endpoints onto ``app`` (WSGI and ASGI)."""
         self._app = app
         self.recompile(app.container)
+        # Registrations made during setup are already reflected in the initial
+        # listing, so do not queue list_changed notifications for them.
+        with self._notification_lock:
+            self._notifications.clear()
         endpoint = "/" + path.strip("/") if path.strip("/") else "/mcp"
         mcp = self
 
@@ -664,10 +681,9 @@ class MCPServer:
             wants_sse = "text/event-stream" in accept and "application/json" not in accept
             if wants_sse:
                 headers = {"mcp-session-id": new_sid} if new_sid else {}
-                return EventSourceResponse(
-                    [SSEEvent(event="message", data=reply)],
-                    headers=headers,
-                )
+                events = [SSEEvent(event="message", data=msg) for msg in mcp.drain_notifications()]
+                events.append(SSEEvent(event="message", data=reply))
+                return EventSourceResponse(events, headers=headers)
             return res.json(reply, 200)
 
         async def mcp_get(req: Request, res: Response) -> Response:
@@ -686,6 +702,8 @@ class MCPServer:
                         "protocolVersion": DEFAULT_PROTOCOL_VERSION,
                     },
                 )
+                for msg in mcp.drain_notifications():
+                    yield SSEEvent(event="message", data=msg)
 
             return EventSourceResponse(notify_stream(), headers=headers)
 
@@ -794,6 +812,11 @@ class MCPServer:
                 if container is not None:
                     run_coroutine_sync(container.close())
 
+            for notification in self.drain_notifications():
+                out.write(
+                    json.dumps(notification, default=_default_json, ensure_ascii=False) + "\n"
+                )
+                out.flush()
             if reply is not None:
                 out.write(json.dumps(reply, default=_default_json, ensure_ascii=False) + "\n")
                 out.flush()
