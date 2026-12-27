@@ -87,6 +87,7 @@ def _cmd_routes(args: argparse.Namespace) -> int:
     print(f"\n{len(routes)} route(s)")
     return 0
 
+
 def _cmd_graph(args: argparse.Namespace) -> int:
     """Print a Mermaid flowchart of the route table."""
     app = _load_app(args.app)
