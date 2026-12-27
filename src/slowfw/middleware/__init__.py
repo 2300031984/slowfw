@@ -32,6 +32,7 @@ __all__ = [
     "ProxyHeadersMiddleware",
     "RateLimitMiddleware",
     "RateLimitStore",
+    "RedisRateLimitStore",
     "RequestIDMiddleware",
     "SecurityHeadersMiddleware",
     "Session",
