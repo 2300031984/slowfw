@@ -494,7 +494,7 @@ class TestMCPServer:
             },
         ).json()
         assert read_bad["error"]["code"] == -32002
-        assert "error" in read_bad
+        assert read_bad["id"] == 10
         assert read_bad["jsonrpc"] == "2.0"
 
         # Valid template match with multi-char slug
@@ -507,6 +507,7 @@ class TestMCPServer:
                 "params": {"uri": "doc://hello-world"},
             },
         ).json()
+        assert read_ok["id"] == 11
         assert read_ok["result"]["contents"][0]["text"] == "# hello-world"
 
         # Static resource mime types
@@ -527,7 +528,9 @@ class TestMCPServer:
                 "params": {"name": "review_prompt", "arguments": {"code": "x = 1"}},
             },
         ).json()
-        assert "security" in prompt_default["result"]["messages"][0]["content"]["text"]
+        default_text = prompt_default["result"]["messages"][0]["content"]["text"]
+        assert "security" in default_text
+        assert "x = 1" in default_text
 
         # Prompt with explicit focus
         prompt_focus = client.post(
@@ -542,7 +545,9 @@ class TestMCPServer:
                 },
             },
         ).json()
-        assert "perf" in prompt_focus["result"]["messages"][0]["content"]["text"]
+        focus_text = prompt_focus["result"]["messages"][0]["content"]["text"]
+        assert "perf" in focus_text
+        assert "x = 1" in focus_text
 
         # Invalid prompt args: missing required
         prompt_bad = client.post(
@@ -554,8 +559,9 @@ class TestMCPServer:
                 "params": {"name": "review_prompt", "arguments": {}},
             },
         ).json()
-        assert "error" in prompt_bad
-        assert prompt_bad["error"]["code"] in (-32602, -32002, -32603)
+        assert prompt_bad["id"] == 15
+        assert prompt_bad["error"]["code"] == -32602
+        assert "message" in prompt_bad["error"]
 
         # Unknown prompt name
         prompt_unknown = client.post(
@@ -567,7 +573,9 @@ class TestMCPServer:
                 "params": {"name": "nope", "arguments": {"code": "x"}},
             },
         ).json()
-        assert "error" in prompt_unknown
+        assert prompt_unknown["id"] == 16
+        assert prompt_unknown["error"]["code"] == -32601
+        assert "message" in prompt_unknown["error"]
 
         # prompts/list includes arguments metadata
         plist = client.post(
