@@ -316,13 +316,50 @@ class TestAISchemaAndTools:
         # Interleaved fragments across two tool calls + usage-only event + empty choices + DONE
         # Build payload via json to avoid escaping issues
         import json as _j
+
         _events = [
             {"choices": [{"delta": {"content": "Hel"}}]},
             {"choices": [{"delta": {"content": "lo"}}]},
-            {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "fn", "arguments": "{\"k\":"}}]}}]},
-            {"choices": [{"delta": {"tool_calls": [{"index": 1, "id": "c2", "function": {"name": "gn", "arguments": "{\"v\":"}}]}}]},
-            {"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": "1}"}}]}}]},
-            {"choices": [{"delta": {"tool_calls": [{"index": 1, "function": {"arguments": "2}"}}]}}]},
+            {
+                "choices": [
+                    {
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "c1",
+                                    "function": {"name": "fn", "arguments": '{"k":'},
+                                }
+                            ]
+                        }
+                    }
+                ]
+            },
+            {
+                "choices": [
+                    {
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "index": 1,
+                                    "id": "c2",
+                                    "function": {"name": "gn", "arguments": '{"v":'},
+                                }
+                            ]
+                        }
+                    }
+                ]
+            },
+            {
+                "choices": [
+                    {"delta": {"tool_calls": [{"index": 0, "function": {"arguments": "1}"}}]}}
+                ]
+            },
+            {
+                "choices": [
+                    {"delta": {"tool_calls": [{"index": 1, "function": {"arguments": "2}"}}]}}
+                ]
+            },
             {"choices": [], "usage": {"prompt_tokens": 5, "completion_tokens": 3}},
             {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
         ]
@@ -335,7 +372,6 @@ class TestAISchemaAndTools:
         # Content deltas
         assert "".join(c.delta for c in chunks) == "Hello"
         # Tool calls assembled
-        final = chunks[-2] if chunks[-1].finish_reason is None else chunks[-1]
         # Find chunk with tool_calls
         tool_chunk = [c for c in chunks if c.tool_calls]
         assert len(tool_chunk) == 1
@@ -376,7 +412,7 @@ class TestAISchemaAndTools:
             b'data: {"choices":[{"delta":{"content":"Hi"}}]}\n\n'
             b'data: {"choices":[]}\n\n'
             b'data: {"choices":[],"usage":{"prompt_tokens":2,"completion_tokens":1}}\n\n'
-            b'data: [DONE]\n\n'
+            b"data: [DONE]\n\n"
         )
         with patch("urllib.request.urlopen", return_value=_FakeResp(sse_payload)):
             chunks = list(provider.stream([Message(role="user", content="hi")]))
@@ -409,13 +445,12 @@ class TestAISchemaAndTools:
 
         sse_payload = (
             b'data: {"choices":[{"delta":{"content":"A"}}]}\n\n'
-            b'data: [DONE]\n\n'
+            b"data: [DONE]\n\n"
             b'data: {"choices":[{"delta":{"content":"B"}}]}\n\n'
         )
         with patch("urllib.request.urlopen", return_value=_FakeResp(sse_payload)):
             chunks = list(provider.stream([Message(role="user", content="hi")]))
         assert "".join(c.delta for c in chunks) == "A"
-
 
     def test_mock_provider_streaming_and_exhaustion(self) -> None:
         mock = MockLLMProvider(responses=["one two"])
