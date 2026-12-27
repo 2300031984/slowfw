@@ -92,11 +92,10 @@ def _cmd_graph(args: argparse.Namespace) -> int:
     """Print a Mermaid flowchart of the route table."""
     app = _load_app(args.app)
     print("graph TD")
-    for route in app.routes():
-        node_id = route.path.replace("/", "_").replace("{", "").replace("}", "") or "root"
-        if not node_id.startswith("_"):
-            node_id = "_" + node_id
-        label = f"{route.method} {route.path}"
+    for route in sorted(app.routes, key=lambda r: (r.path, r.method)):
+        slug = "".join(c if c.isalnum() else "_" for c in f"{route.method}_{route.path}")
+        node_id = "n_" + (slug.strip("_") or "root")
+        label = f"{route.method} {route.path}".replace('"', "'")
         print(f'    {node_id}["{label}"]')
     return 0
 
