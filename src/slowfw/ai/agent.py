@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import json
 import threading
 import time
@@ -271,17 +272,36 @@ class Agent:
     ) -> LLMResponse:
         """Stream provider chunks, emitting text_delta events, return full response."""
 
+        deadline_at: float | None = None
+        if self.stream_deadline_seconds is not None:
+            deadline_at = time.monotonic() + self.stream_deadline_seconds
+
         astream = getattr(self.provider, "astream", None)
-        if astream is not None and is_async_callable(astream):
+        stream: t.Any = None
+        if astream is not None and (
+            inspect.isasyncgenfunction(astream) or is_async_callable(astream)
+        ):
             stream = astream(
                 messages,
                 tools=tool_schemas,
                 temperature=self.temperature,
                 response_format=response_format,
             )
-        else:
-            # Fallback to complete
-            resp = await self._call_provider(messages, tool_schemas, response_format)
+            if inspect.isawaitable(stream):
+                stream = await stream
+        if stream is None or not hasattr(stream, "__aiter__"):
+            # Fallback to complete, obeying the configured stream deadline.
+            try:
+                async with (
+                    asyncio.timeout(self.stream_deadline_seconds)
+                    if self.stream_deadline_seconds is not None
+                    else contextlib.nullcontext()
+                ):
+                    resp = await self._call_provider(messages, tool_schemas, response_format)
+            except TimeoutError:
+                if deadline_at is not None and time.monotonic() >= deadline_at:
+                    return LLMResponse(content="", finish_reason="timeout", usage=Usage())
+                raise
             if emit is not None:
                 await emit(
                     AgentEvent(
@@ -297,7 +317,7 @@ class Agent:
         usage: t.Any = None
         try:
             async with (
-                asyncio.timeout(self.stream_deadline_seconds)  # type: ignore[attr-defined]
+                asyncio.timeout(self.stream_deadline_seconds)
                 if self.stream_deadline_seconds is not None
                 else contextlib.nullcontext()
             ):
@@ -308,7 +328,11 @@ class Agent:
                             await emit(
                                 AgentEvent(
                                     event="text_delta",
-                                    data={"run_id": run_id, "step": step_num, "delta": chunk.delta},
+                                    data={
+                                        "run_id": run_id,
+                                        "step": step_num,
+                                        "delta": chunk.delta,
+                                    },
                                 )
                             )
                     if chunk.tool_calls:
@@ -317,10 +341,12 @@ class Agent:
                         finish_reason = chunk.finish_reason
                     if chunk.usage is not None:
                         usage = chunk.usage
-        except (TimeoutError, asyncio.TimeoutError):
+        except TimeoutError:
+            if deadline_at is None or time.monotonic() < deadline_at:
+                # A provider-raised TimeoutError before the deadline is a
+                # provider failure, not our stream-deadline expiry.
+                raise
             finish_reason = "timeout"
-
-        from ..ai.providers import LLMResponse, Usage
 
         full_content = "".join(content_parts)
         return LLMResponse(
@@ -388,6 +414,25 @@ class Agent:
                     error=str(exc),
                 )
                 await _emit("error", {"run_id": run_id, "status": result.status, "error": str(exc)})
+                return result
+
+            if llm_resp.finish_reason == "timeout":
+                duration_ms = round((time.perf_counter() - started) * 1000, 2)
+                result = AgentRunResult(
+                    run_id=run_id,
+                    output=None,
+                    raw_text=llm_resp.content,
+                    status="timeout",
+                    steps=steps,
+                    messages=messages,
+                    usage=budget.used,
+                    session_id=session_id,
+                    duration_ms=duration_ms,
+                    error=(f"Stream deadline exceeded after {self.stream_deadline_seconds}s"),
+                )
+                await _emit(
+                    "error", {"run_id": run_id, "status": result.status, "error": result.error}
+                )
                 return result
 
             messages.append(llm_resp.to_message())
