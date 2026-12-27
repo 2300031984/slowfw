@@ -6,7 +6,6 @@ import threading
 import time
 import typing as t
 
-from ..decorators import never_suspends
 from ..exceptions import HTTPException
 from ..response import Response
 from .base import Middleware
@@ -51,10 +50,22 @@ class PrometheusMetricsMiddleware(Middleware):
         self._latencies: dict[tuple[str, str], list[t.Any]] = {}
         self._lock = threading.Lock()
 
-    @never_suspends
     async def dispatch(
         self, request: t.Any, response: t.Any, call_next: t.Callable[[], t.Any]
     ) -> t.Any:
+        # Serve /metrics endpoint directly.
+        path = getattr(request, "path", None)
+        if path is None:
+            url = getattr(request, "url", None)
+            if isinstance(url, str):
+                path = url
+            elif url is not None:
+                path = getattr(url, "path", None)
+        if isinstance(path, str) and path.rstrip("/") == "/metrics":
+            response.status_code = 200
+            response.set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+            response.body = self.render().encode("utf-8")
+            return response
         start = time.perf_counter()
         status = 200
         try:
