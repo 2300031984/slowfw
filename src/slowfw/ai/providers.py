@@ -539,7 +539,6 @@ class OpenAICompatibleProvider:
             yield chunk
 
 
-
 class RetryableLLMProviderError(LLMProviderError):
     """Raised when a provider failure is retryable."""
 
@@ -577,7 +576,9 @@ class RetryLLMProvider:
         self._base_delay = base_delay
         self._max_delay = max_delay
         self._jitter = jitter
-        self._retryable = retryable or (lambda exc: isinstance(exc, (LLMProviderError, TimeoutError, OSError)))
+        self._retryable = retryable or (
+            lambda exc: isinstance(exc, (LLMProviderError, TimeoutError, OSError))
+        )
 
     def _retry_delay(self, attempt: int) -> float:
         import random
@@ -713,7 +714,6 @@ class RetryLLMProvider:
             response_format=response_format,
         ):
             yield chunk
-
 
 
 def _safe_parse_json_dict(raw: str | dict[str, t.Any]) -> dict[str, t.Any]:
