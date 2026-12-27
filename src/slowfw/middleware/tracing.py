@@ -24,9 +24,15 @@ class TracingMiddleware(Middleware):
         trace_id = state.get("trace_id") if state is not None else None
         if not isinstance(trace_id, str) or not trace_id:
             trace_id = uuid.uuid4().hex
+        # Validate trace ID is Latin-1 encodable for HTTP headers.
+        try:
+            trace_id.encode("latin-1")
+        except (UnicodeEncodeError, AttributeError):
+            trace_id = uuid.uuid4().hex
         if state is not None:
             state.trace_id = trace_id
         result = await call_next()
         target = result if isinstance(result, Response) else response
-        target.set(self.header, trace_id)
+        if isinstance(target, Response):
+            target.set(self.header, trace_id)
         return result
