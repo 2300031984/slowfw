@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import threading
 import time
 import typing as t
-from collections import deque
 
+from ..decorators import never_suspends
 from ..exceptions import HTTPException
 from ..response import Response
 from .base import Middleware
+
+_BUCKETS = (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0)
+_UNMATCHED = "<unmatched>"
 
 
 def _escape_label_value(value: object) -> str:
@@ -20,6 +24,21 @@ def _escape_label_value(value: object) -> str:
     return text
 
 
+def _route_label(request: t.Any) -> str:
+    """Return a bounded, identifier-free route label for ``request``.
+
+    Matched requests use the route template (``/users/{id}``), never the raw
+    path, so per-user identifiers cannot create unbounded metric series.
+    Unmatched requests share a single ``<unmatched>`` series.
+    """
+    scope = getattr(request, "scope", None)
+    route = scope.get("route") if isinstance(scope, dict) else None
+    path = getattr(route, "path", None)
+    if isinstance(path, str) and path:
+        return path
+    return _UNMATCHED
+
+
 class PrometheusMetricsMiddleware(Middleware):
     """Collect request counts and latency; expose via ``/metrics``.
 
@@ -28,14 +47,18 @@ class PrometheusMetricsMiddleware(Middleware):
 
     def __init__(self) -> None:
         self._counts: dict[tuple[str, str, str], int] = {}
-        self._latencies: dict[tuple[str, str], deque[float]] = {}
-        self._lock = __import__("threading").Lock()
+        # (method, route) -> [bucket_counts for _BUCKETS + +Inf, sum, count]
+        self._latencies: dict[tuple[str, str], list[t.Any]] = {}
+        self._lock = threading.Lock()
 
-    def dispatch(self, request: t.Any, response: t.Any, call_next: t.Callable[[], t.Any]) -> t.Any:
+    @never_suspends
+    async def dispatch(
+        self, request: t.Any, response: t.Any, call_next: t.Callable[[], t.Any]
+    ) -> t.Any:
         start = time.perf_counter()
         status = 200
         try:
-            result = call_next()
+            result = await call_next()
             target = result if isinstance(result, Response) else response
             status = getattr(target, "status_code", status)
             return result
@@ -47,19 +70,21 @@ class PrometheusMetricsMiddleware(Middleware):
             raise
         finally:
             duration = time.perf_counter() - start
-            route = getattr(request, "path", None)
-            if route is None:
-                url = getattr(request, "url", None)
-                if isinstance(url, dict):
-                    route = url.get("path", "unknown")
-                else:
-                    route = getattr(url, "path", "unknown") or "unknown"
+            route = _route_label(request)
             method = getattr(request, "method", "UNKNOWN")
             with self._lock:
                 key = (method, route, str(status))
                 self._counts[key] = self._counts.get(key, 0) + 1
-                lat_key = (method, route)
-                self._latencies.setdefault(lat_key, deque(maxlen=1024)).append(duration)
+                lat = self._latencies.get((method, route))
+                if lat is None:
+                    lat = [[0] * (len(_BUCKETS) + 1), 0.0, 0]
+                    self._latencies[(method, route)] = lat
+                for index, bound in enumerate(_BUCKETS):
+                    if duration <= bound:
+                        lat[0][index] += 1
+                lat[0][-1] += 1
+                lat[1] += duration
+                lat[2] += 1
 
     def render(self) -> str:
         lines: list[str] = []
@@ -70,24 +95,22 @@ class PrometheusMetricsMiddleware(Middleware):
                 lines.append(
                     f'http_requests_total{{method="{_escape_label_value(method)}",route="{_escape_label_value(route)}",status="{_escape_label_value(status)}"}} {count}'
                 )
-            _BUCKETS = (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0)
             lines.append("# HELP http_request_duration_seconds Request latency.")
             lines.append("# TYPE http_request_duration_seconds histogram")
-            for (method, route), durations in sorted(self._latencies.items()):
-                total = sum(durations)
-                cnt = len(durations)
-                for b in _BUCKETS:
-                    bc = sum(1 for d in durations if d <= b)
+            for (method, route), (buckets, total, cnt) in sorted(self._latencies.items()):
+                escaped_method = _escape_label_value(method)
+                escaped_route = _escape_label_value(route)
+                for bound, bucket_count in zip(_BUCKETS, buckets, strict=False):
                     lines.append(
-                        f'http_request_duration_seconds_bucket{{method="{_escape_label_value(method)}",route="{_escape_label_value(route)}",le="{b}"}} {bc}'
+                        f'http_request_duration_seconds_bucket{{method="{escaped_method}",route="{escaped_route}",le="{bound}"}} {bucket_count}'
                     )
                 lines.append(
-                    f'http_request_duration_seconds_bucket{{method="{_escape_label_value(method)}",route="{_escape_label_value(route)}",le="+Inf"}} {cnt}'
+                    f'http_request_duration_seconds_bucket{{method="{escaped_method}",route="{escaped_route}",le="+Inf"}} {buckets[-1]}'
                 )
                 lines.append(
-                    f'http_request_duration_seconds_sum{{method="{_escape_label_value(method)}",route="{_escape_label_value(route)}"}} {total:.6f}'
+                    f'http_request_duration_seconds_sum{{method="{escaped_method}",route="{escaped_route}"}} {total:.6f}'
                 )
                 lines.append(
-                    f'http_request_duration_seconds_count{{method="{_escape_label_value(method)}",route="{_escape_label_value(route)}"}} {cnt}'
+                    f'http_request_duration_seconds_count{{method="{escaped_method}",route="{escaped_route}"}} {cnt}'
                 )
         return "\n".join(lines) + "\n"
