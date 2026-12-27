@@ -88,7 +88,11 @@ class RateLimitMiddleware:
         if self.skip is not None and self.skip(request):
             return await call_next()
 
-        count, reset_in = self.store.hit(self.key(request), self.limit, self.window)
+        hit_method = getattr(self.store, "ahit", None)
+        if hit_method is not None:
+            count, reset_in = await hit_method(self.key(request), self.limit, self.window)
+        else:
+            count, reset_in = self.store.hit(self.key(request), self.limit, self.window)
         remaining = max(0, self.limit - count)
 
         if self.headers:

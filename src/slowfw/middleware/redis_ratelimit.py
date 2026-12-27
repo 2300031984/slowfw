@@ -42,8 +42,21 @@ class RedisRateLimitStore:
         )
         self._prefix = prefix
 
+    def _now(self) -> float:
+        """Shared clock source: use Redis TIME when available, else local time."""
+        try:
+            secs, micros = self._client.time()
+            return float(secs) + float(micros) / 1_000_000.0
+        except Exception:
+            return time.time()
+
+    async def ahit(self, key: str, limit: int, window: float) -> tuple[int, float]:
+        """Async variant that runs Redis I/O in a thread to avoid blocking the event loop."""
+        import asyncio
+        return await asyncio.to_thread(self.hit, key, limit, window)
+
     def hit(self, key: str, limit: int, window: float) -> tuple[int, float]:
-        now = time.time()
+        now = self._now()
         cutoff = now - window
         # Include the window in the key so policies with different windows do
         # not prune each other's history.
