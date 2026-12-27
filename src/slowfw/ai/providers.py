@@ -76,6 +76,8 @@ class ToolCall:
     id: str
     name: str
     arguments: dict[str, t.Any] = field(default_factory=dict)
+    #: Provider-specific extras (for example Gemini thought signatures).
+    metadata: dict[str, t.Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, t.Any]:
         return {
@@ -590,6 +592,98 @@ def _parse_openai_response(data: dict[str, t.Any], *, default_model: str) -> LLM
 # ---------------------------------------------------------------------------
 
 
+# Keys Gemini's Schema object does not accept from JSON Schema output.
+_GEMINI_UNSUPPORTED_SCHEMA_KEYS = frozenset(
+    {
+        "additionalProperties",
+        "$schema",
+        "$id",
+        "$defs",
+        "definitions",
+        "default",
+        "examples",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "title",
+    }
+)
+
+
+def _gemini_schema(schema: t.Any, defs: dict[str, t.Any] | None = None) -> t.Any:
+    """Convert a JSON Schema fragment into a Gemini-compatible schema.
+
+    Resolves local ``$ref`` pointers, inlines ``$defs``/``definitions``,
+    uppercases primitive type names, and drops keywords Gemini rejects.
+    """
+    if not isinstance(schema, dict):
+        return schema
+    if defs is None:
+        defs = {}
+        for container in ("$defs", "definitions"):
+            if isinstance(schema.get(container), dict):
+                defs.update(schema[container])
+    ref = schema.get("$ref")
+    if isinstance(ref, str):
+        name = ref.rsplit("/", 1)[-1]
+        target = defs.get(name)
+        if isinstance(target, dict):
+            return _gemini_schema(target, defs)
+        return {}
+    out: dict[str, t.Any] = {}
+    for key, value in schema.items():
+        if key in _GEMINI_UNSUPPORTED_SCHEMA_KEYS:
+            continue
+        if key == "type" and isinstance(value, str):
+            out[key] = value.upper()
+        elif key == "anyOf" or key == "oneOf":
+            variants = [_gemini_schema(v, defs) for v in value] if isinstance(value, list) else []
+            non_null = [v for v in variants if v.get("type") != "NULL"]
+            if len(non_null) == 1:
+                out.update(non_null[0])
+            else:
+                out["anyOf"] = variants
+        elif key == "properties" and isinstance(value, dict):
+            out[key] = {name: _gemini_schema(sub, defs) for name, sub in value.items()}
+        elif key == "items":
+            out[key] = _gemini_schema(value, defs)
+        elif key == "allOf" and isinstance(value, list):
+            merged: dict[str, t.Any] = {"type": "OBJECT", "properties": {}}
+            for sub in value:
+                conv = _gemini_schema(sub, defs)
+                if conv.get("type"):
+                    merged["type"] = conv["type"]
+                merged.setdefault("properties", {}).update(conv.get("properties") or {})
+                if conv.get("required"):
+                    merged.setdefault("required", []).extend(conv["required"])
+                for extra_key in ("description", "nullable"):
+                    if extra_key in conv:
+                        merged[extra_key] = conv[extra_key]
+            out.update(merged)
+        else:
+            out[key] = value
+    return out
+
+
+def _gemini_usage(usage_raw: t.Any) -> Usage:
+    """Convert Gemini ``usageMetadata`` into :class:`Usage`.
+
+    Gemini reports thinking tokens and tool-use prompt tokens separately;
+    they count toward the billable totals, so fold them in.
+    """
+    if not isinstance(usage_raw, dict):
+        return Usage()
+
+    def _as_int(key: str) -> int:
+        try:
+            return int(usage_raw.get(key, 0) or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    input_tokens = _as_int("promptTokenCount") + _as_int("toolUsePromptTokenCount")
+    output_tokens = _as_int("candidatesTokenCount") + _as_int("thoughtsTokenCount")
+    return Usage(input_tokens=input_tokens, output_tokens=output_tokens)
+
+
 class GeminiProvider:
     """Zero-dependency HTTP client for the Google Gemini ``generateContent`` API.
 
@@ -644,14 +738,18 @@ class GeminiProvider:
                 if msg.content:
                     parts.append({"text": msg.content})
                 for tc in msg.tool_calls:
-                    parts.append(
-                        {
-                            "functionCall": {
-                                "name": tc.name,
-                                "args": tc.arguments,
-                            }
+                    fc_part: dict[str, t.Any] = {
+                        "functionCall": {
+                            "name": tc.name,
+                            "args": tc.arguments,
                         }
-                    )
+                    }
+                    if tc.metadata.get("gemini_id_present"):
+                        fc_part["functionCall"]["id"] = tc.id
+                    signature = tc.metadata.get("gemini_thought_signature")
+                    if signature:
+                        fc_part["thoughtSignature"] = signature
+                    parts.append(fc_part)
                 if not parts:
                     parts.append({"text": ""})
                 contents.append({"role": "model", "parts": parts})
@@ -725,7 +823,7 @@ class GeminiProvider:
             }
             params = fn.get("parameters")
             if params:
-                decl["parameters"] = params
+                decl["parameters"] = _gemini_schema(params)
             declarations.append(decl)
         if not declarations:
             return None
@@ -766,7 +864,7 @@ class GeminiProvider:
             if isinstance(schema, dict):
                 js = schema.get("schema")
                 if isinstance(js, dict):
-                    gen_config["responseSchema"] = js
+                    gen_config["responseSchema"] = _gemini_schema(js)
         if gen_config:
             payload["generationConfig"] = gen_config
 
@@ -782,7 +880,9 @@ class GeminiProvider:
             url += "?alt=sse"
         return url
 
-    def _parse_response(self, data: dict[str, t.Any]) -> LLMResponse:
+    def _parse_response(self, data: t.Any) -> LLMResponse:
+        if not isinstance(data, dict):
+            raise LLMProviderError("Gemini API returned a malformed response")
         candidates = data.get("candidates") or []
         if not candidates:
             raise LLMProviderError("Gemini API returned no candidates")
@@ -797,11 +897,18 @@ class GeminiProvider:
                 text_parts.append(str(part["text"]))
             elif "functionCall" in part:
                 fc = part["functionCall"] or {}
+                metadata: dict[str, t.Any] = {}
+                if fc.get("id"):
+                    metadata["gemini_id_present"] = True
+                signature = part.get("thoughtSignature")
+                if isinstance(signature, str) and signature:
+                    metadata["gemini_thought_signature"] = signature
                 tool_calls.append(
                     ToolCall(
                         id=str(fc.get("id") or f"call_{idx}"),
                         name=str(fc.get("name", "")),
                         arguments=_safe_parse_json_dict(fc.get("args", {})),
+                        metadata=metadata,
                     )
                 )
 
@@ -812,11 +919,7 @@ class GeminiProvider:
         elif finish_reason in ("max_tokens", "max_output_tokens"):
             finish_reason = "length"
 
-        usage_raw = data.get("usageMetadata") or {}
-        usage = Usage(
-            input_tokens=int(usage_raw.get("promptTokenCount", 0)),
-            output_tokens=int(usage_raw.get("candidatesTokenCount", 0)),
-        )
+        usage = _gemini_usage(data.get("usageMetadata"))
 
         return LLMResponse(
             content="".join(text_parts),
@@ -852,18 +955,30 @@ class GeminiProvider:
             headers={
                 "Content-Type": "application/json",
                 "Accept": "application/json",
-                "x-goog-api-key": t.cast(str, self.api_key),
                 **self.extra_headers,
             },
             method="POST",
         )
+        # Unredirected: urllib drops this header when a redirect crosses to
+        # another origin, so the API key never leaks to a third-party host.
+        req.add_unredirected_header("x-goog-api-key", t.cast(str, self.api_key))
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:  # noqa: S310
                 data = json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
-            err_body = exc.read().decode("utf-8", errors="replace")[:500]
+            try:
+                err_body = exc.read().decode("utf-8", errors="replace")[:500]
+            except Exception:
+                err_body = ""
             raise LLMProviderError(f"Gemini API returned {exc.code}: {err_body}") from exc
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        except json.JSONDecodeError as exc:
+            raise LLMProviderError(f"Gemini API returned invalid JSON: {exc}") from exc
+        except (
+            urllib.error.URLError,
+            TimeoutError,
+            OSError,
+            http.client.HTTPException,
+        ) as exc:
             raise LLMProviderError(f"Gemini API request failed: {exc}") from exc
 
         return self._parse_response(data)
@@ -910,11 +1025,11 @@ class GeminiProvider:
             headers={
                 "Content-Type": "application/json",
                 "Accept": "text/event-stream",
-                "x-goog-api-key": t.cast(str, self.api_key),
                 **self.extra_headers,
             },
             method="POST",
         )
+        req.add_unredirected_header("x-goog-api-key", t.cast(str, self.api_key))
         try:
             resp = urllib.request.urlopen(req, timeout=self.timeout)  # noqa: S310
         except urllib.error.HTTPError as exc:
@@ -942,6 +1057,8 @@ class GeminiProvider:
                         chunk_data = json.loads(line)
                     except json.JSONDecodeError:
                         continue
+                    if not isinstance(chunk_data, dict):
+                        continue
                     candidates = chunk_data.get("candidates") or []
                     if not candidates:
                         prompt_feedback = chunk_data.get("promptFeedback")
@@ -951,10 +1068,7 @@ class GeminiProvider:
                             )
                         usage_raw = chunk_data.get("usageMetadata")
                         if isinstance(usage_raw, dict):
-                            latest_usage = Usage(
-                                input_tokens=int(usage_raw.get("promptTokenCount", 0)),
-                                output_tokens=int(usage_raw.get("candidatesTokenCount", 0)),
-                            )
+                            latest_usage = _gemini_usage(usage_raw)
                         continue
                     candidate = candidates[0]
                     content_obj = candidate.get("content") or {}
@@ -965,11 +1079,18 @@ class GeminiProvider:
                             delta_text += str(part["text"])
                         elif "functionCall" in part:
                             fc = part["functionCall"] or {}
+                            call_metadata: dict[str, t.Any] = {}
+                            if fc.get("id"):
+                                call_metadata["gemini_id_present"] = True
+                            signature = part.get("thoughtSignature")
+                            if isinstance(signature, str) and signature:
+                                call_metadata["gemini_thought_signature"] = signature
                             pending_calls.append(
                                 {
                                     "id": str(fc.get("id") or f"call_{len(pending_calls)}"),
                                     "name": str(fc.get("name", "")),
                                     "arguments": _safe_parse_json_dict(fc.get("args", {})),
+                                    "metadata": call_metadata,
                                 }
                             )
                     finish_reason_raw = candidate.get("finishReason")
@@ -982,12 +1103,8 @@ class GeminiProvider:
                         )
 
                     usage_raw = chunk_data.get("usageMetadata")
-                    usage = None
                     if isinstance(usage_raw, dict):
-                        latest_usage = Usage(
-                            input_tokens=int(usage_raw.get("promptTokenCount", 0)),
-                            output_tokens=int(usage_raw.get("candidatesTokenCount", 0)),
-                        )
+                        latest_usage = _gemini_usage(usage_raw)
 
                     emitted_calls: list[ToolCall] = []
                     if finish_reason and pending_calls:
@@ -997,16 +1114,16 @@ class GeminiProvider:
                                     id=entry["id"],
                                     name=entry["name"],
                                     arguments=entry["arguments"],
+                                    metadata=entry.get("metadata") or {},
                                 )
                             )
                         pending_calls.clear()
 
-                    if delta_text or emitted_calls or finish_reason or usage:
+                    if delta_text or emitted_calls or finish_reason:
                         yield LLMChunk(
                             delta=delta_text,
                             tool_calls=emitted_calls,
                             finish_reason=finish_reason,
-                            usage=usage,
                         )
 
         except (TimeoutError, OSError, http.client.HTTPException) as exc:
