@@ -234,6 +234,7 @@ class TestAISchemaAndTools:
         class _FakeResp:
             def __init__(self, body: bytes) -> None:
                 self._buf = io.BytesIO(body)
+                self.closed = False
 
             def read(self) -> bytes:
                 return self._buf.read()
@@ -245,7 +246,8 @@ class TestAISchemaAndTools:
                 return self
 
             def __exit__(self, *args):
-                pass
+                self.closed = True
+                self._buf.close()
 
         complete_payload = json.dumps(
             {
@@ -286,8 +288,10 @@ class TestAISchemaAndTools:
             b'data: {"choices":[{"delta":{"content":"lo","tool_calls":[{"index":0,"id":"c1","function":{"name":"fn","arguments":"{\\"k\\":1}"}}]},"finish_reason":"tool_calls"}]}\n\n'
             b"data: [DONE]\n\n"
         )
-        with patch("urllib.request.urlopen", return_value=_FakeResp(sse_payload)):
+        fake_resp = _FakeResp(sse_payload)
+        with patch("urllib.request.urlopen", return_value=fake_resp):
             chunks = list(provider.stream([Message(role="user", content="hi")]))
+        assert fake_resp.closed
         assert "".join(c.delta for c in chunks) == "Hello"
         assert chunks[-1].tool_calls[0].arguments == {"k": 1}
 
@@ -300,6 +304,7 @@ class TestAISchemaAndTools:
         class _FakeResp:
             def __init__(self, body: bytes) -> None:
                 self._buf = io.BytesIO(body)
+                self.closed = False
 
             def read(self) -> bytes:
                 return self._buf.read()
@@ -311,7 +316,8 @@ class TestAISchemaAndTools:
                 return self
 
             def __exit__(self, *args):
-                pass
+                self.closed = True
+                self._buf.close()
 
         # Interleaved fragments across two tool calls + usage-only event + empty choices + DONE
         # Build payload via json to avoid escaping issues
@@ -367,8 +373,10 @@ class TestAISchemaAndTools:
         for _ev in _events:
             sse_payload += ("data: " + _j.dumps(_ev) + "\n\n").encode()
         sse_payload += b"data: [DONE]\n\n"
-        with patch("urllib.request.urlopen", return_value=_FakeResp(sse_payload)):
+        fake_resp = _FakeResp(sse_payload)
+        with patch("urllib.request.urlopen", return_value=fake_resp):
             chunks = list(provider.stream([Message(role="user", content="hi")]))
+        assert fake_resp.closed
         # Content deltas
         assert "".join(c.delta for c in chunks) == "Hello"
         # Tool calls assembled
@@ -376,8 +384,10 @@ class TestAISchemaAndTools:
         tool_chunk = [c for c in chunks if c.tool_calls]
         assert len(tool_chunk) == 1
         assert len(tool_chunk[0].tool_calls) == 2
+        assert tool_chunk[0].tool_calls[0].id == "c1"
         assert tool_chunk[0].tool_calls[0].name == "fn"
         assert tool_chunk[0].tool_calls[0].arguments == {"k": 1}
+        assert tool_chunk[0].tool_calls[1].id == "c2"
         assert tool_chunk[0].tool_calls[1].name == "gn"
         assert tool_chunk[0].tool_calls[1].arguments == {"v": 2}
         # Usage emitted
@@ -395,6 +405,7 @@ class TestAISchemaAndTools:
         class _FakeResp:
             def __init__(self, body: bytes) -> None:
                 self._buf = io.BytesIO(body)
+                self.closed = False
 
             def read(self) -> bytes:
                 return self._buf.read()
@@ -406,7 +417,8 @@ class TestAISchemaAndTools:
                 return self
 
             def __exit__(self, *args):
-                pass
+                self.closed = True
+                self._buf.close()
 
         sse_payload = (
             b'data: {"choices":[{"delta":{"content":"Hi"}}]}\n\n'
@@ -414,8 +426,10 @@ class TestAISchemaAndTools:
             b'data: {"choices":[],"usage":{"prompt_tokens":2,"completion_tokens":1}}\n\n'
             b"data: [DONE]\n\n"
         )
-        with patch("urllib.request.urlopen", return_value=_FakeResp(sse_payload)):
+        fake_resp = _FakeResp(sse_payload)
+        with patch("urllib.request.urlopen", return_value=fake_resp):
             chunks = list(provider.stream([Message(role="user", content="hi")]))
+        assert fake_resp.closed
         assert "".join(c.delta for c in chunks) == "Hi"
         usage_chunks = [c for c in chunks if c.usage is not None]
         assert len(usage_chunks) == 1
@@ -430,6 +444,7 @@ class TestAISchemaAndTools:
         class _FakeResp:
             def __init__(self, body: bytes) -> None:
                 self._buf = io.BytesIO(body)
+                self.closed = False
 
             def read(self) -> bytes:
                 return self._buf.read()
@@ -441,15 +456,18 @@ class TestAISchemaAndTools:
                 return self
 
             def __exit__(self, *args):
-                pass
+                self.closed = True
+                self._buf.close()
 
         sse_payload = (
             b'data: {"choices":[{"delta":{"content":"A"}}]}\n\n'
             b"data: [DONE]\n\n"
             b'data: {"choices":[{"delta":{"content":"B"}}]}\n\n'
         )
-        with patch("urllib.request.urlopen", return_value=_FakeResp(sse_payload)):
+        fake_resp = _FakeResp(sse_payload)
+        with patch("urllib.request.urlopen", return_value=fake_resp):
             chunks = list(provider.stream([Message(role="user", content="hi")]))
+        assert fake_resp.closed
         assert "".join(c.delta for c in chunks) == "A"
 
     def test_mock_provider_streaming_and_exhaustion(self) -> None:
