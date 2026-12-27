@@ -126,8 +126,16 @@ def _cmd_openapi_diff(args: argparse.Namespace) -> int:
                 continue
             # Check request body required fields
             (op.get("parameters") or []) + (
-                ((op.get("requestBody", {}).get("content", {}).get("application/json", {}).get("schema", {}).get("required", []))
-                and [])
+                (
+                    (
+                        op.get("requestBody", {})
+                        .get("content", {})
+                        .get("application/json", {})
+                        .get("schema", {})
+                        .get("required", [])
+                    )
+                    and []
+                )
                 or []
             )
             # Check response schema type changes (simplified)
