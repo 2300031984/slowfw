@@ -31,6 +31,7 @@ CLI-launched MCP servers).
 from __future__ import annotations
 
 import base64
+import hmac
 import inspect
 import json
 import re
@@ -210,6 +211,8 @@ class MCPServer:
         self.allowed_origins = set(allowed_origins) if allowed_origins is not None else None
         self.require_session = require_session
         self.session_ttl = session_ttl
+        if auth_token is not None and not auth_token:
+            raise ConfigurationError("auth_token must not be empty")
         self.auth_token = auth_token
         self._sessions: dict[str, _SessionState] = {}
         self._lock = threading.Lock()
@@ -588,6 +591,15 @@ class MCPServer:
             return True  # non-browser MCP clients omit Origin
         return "*" in self.allowed_origins or origin in self.allowed_origins
 
+    def _authorized(self, request: Request) -> bool:
+        if self.auth_token is None:
+            return True
+        auth = request.get("authorization") or ""
+        parts = auth.split(None, 1)
+        scheme = parts[0].lower() if parts else ""
+        token = parts[1].strip() if len(parts) == 2 else ""
+        return scheme == "bearer" and hmac.compare_digest(token, self.auth_token)
+
     def mount(
         self,
         app: SlowAPI,
@@ -608,15 +620,9 @@ class MCPServer:
                 return res.status(403).json(
                     _jsonrpc_error(None, INVALID_REQUEST, "Origin not allowed")
                 )
-            if mcp.auth_token is not None:
-                auth = req.get("authorization") or ""
-                parts = auth.split(None, 1)
-                scheme = parts[0].lower() if parts else ""
-                token = parts[1].strip() if len(parts) == 2 else ""
-                if scheme != "bearer" or token != mcp.auth_token:
-                    return res.status(401).json(
-                        _jsonrpc_error(None, INVALID_REQUEST, "Unauthorized")
-                    )
+            if not mcp._authorized(req):
+                res.set("WWW-Authenticate", "Bearer")
+                return res.status(401).json(_jsonrpc_error(None, INVALID_REQUEST, "Unauthorized"))
             try:
                 raw_body = await req.body()
                 payload = json.loads(raw_body.decode(req.charset or "utf-8"))
@@ -660,13 +666,9 @@ class MCPServer:
         async def mcp_get(req: Request, res: Response) -> Response:
             if not mcp._origin_ok(req):
                 return res.status(403).text("Origin not allowed")
-            if mcp.auth_token is not None:
-                auth = req.get("authorization") or ""
-                parts = auth.split(None, 1)
-                scheme = parts[0].lower() if parts else ""
-                token = parts[1].strip() if len(parts) == 2 else ""
-                if scheme != "bearer" or token != mcp.auth_token:
-                    return res.status(401).text("Unauthorized")
+            if not mcp._authorized(req):
+                res.set("WWW-Authenticate", "Bearer")
+                return res.status(401).text("Unauthorized")
             headers = {"mcp-session-id": req.get("mcp-session-id") or ""}
             if not headers["mcp-session-id"]:
                 headers.clear()
@@ -686,6 +688,9 @@ class MCPServer:
         async def mcp_delete(req: Request, res: Response) -> Response:
             if not mcp._origin_ok(req):
                 return res.status(403).text("Origin not allowed")
+            if not mcp._authorized(req):
+                res.set("WWW-Authenticate", "Bearer")
+                return res.status(401).text("Unauthorized")
             sid = req.get("mcp-session-id")
             mcp._delete_session(sid)
             return res.status(204).end()
@@ -720,7 +725,10 @@ class MCPServer:
 
         if expose_manifest:
 
-            def mcp_manifest(res: Response) -> Response:
+            def mcp_manifest(req: Request, res: Response) -> Response:
+                if not mcp._authorized(req):
+                    res.set("WWW-Authenticate", "Bearer")
+                    return res.status(401).text("Unauthorized")
                 return res.json(
                     {
                         "name": mcp.name,
