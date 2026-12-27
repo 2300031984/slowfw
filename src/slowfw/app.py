@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import types
 import typing as t
 from dataclasses import dataclass
 
@@ -49,6 +50,56 @@ __all__ = ["SlowAPI"]
 
 Handler = t.Callable[..., t.Any]
 Decorator = t.Callable[[Handler], Handler]
+
+
+def _model_name(model: t.Any) -> str:
+    return getattr(model, "__name__", None) or repr(model)
+
+
+def _matches_model(value: t.Any, model: t.Any) -> bool:
+    """Best-effort runtime check of ``value`` against ``model`` for debug mode."""
+    if model is None or model is t.Any or model is object:
+        return True
+    if model is type(None):
+        return value is None
+    origin = t.get_origin(model)
+    args = t.get_args(model)
+    if origin in (t.Union, getattr(types, "UnionType", None)):
+        return any(_matches_model(value, arg) for arg in args)
+    if origin in (list, set, frozenset, tuple):
+        if not isinstance(value, origin):
+            return False
+        if origin is tuple and len(args) == 2 and args[1] is Ellipsis:
+            return all(_matches_model(item, args[0]) for item in value)
+        if origin is tuple and args and len(args) == len(value):
+            return all(_matches_model(item, arg) for item, arg in zip(value, args, strict=False))
+        return all(_matches_model(item, args[0]) for item in value) if args else True
+    if origin is dict:
+        if not isinstance(value, dict):
+            return False
+        if len(args) == 2:
+            return all(
+                _matches_model(key, args[0]) and _matches_model(item, args[1])
+                for key, item in value.items()
+            )
+        return True
+    if t.is_typeddict(model):
+        if not isinstance(value, dict):
+            return False
+        annotations = t.get_type_hints(model, include_extras=False)
+        required = getattr(model, "__required_keys__", frozenset(annotations))
+        if not set(required).issubset(value):
+            return False
+        return all(
+            _matches_model(value[key], annotations[key]) for key in value if key in annotations
+        )
+    if model is bool:
+        return isinstance(value, bool)
+    if isinstance(model, type):
+        if model is int and isinstance(value, bool):
+            return False
+        return isinstance(value, model)
+    return True
 
 
 @dataclass
@@ -544,7 +595,7 @@ class SlowAPI:
                 await run_guards(plan.guards, ctx)
                 inner = self._make_handler_call(ctx, plan, executor, loop)
                 result = await run_interceptors(plan.interceptors, ctx, inner)
-                return self._finalise(result, response, plan)
+                return self._finalise(result, response, plan, route)
             finally:
                 await container.close()
 
@@ -596,11 +647,24 @@ class SlowAPI:
 
         return call
 
-    def _finalise(self, result: t.Any, response: Response, plan: _Prepared) -> Response:
+    def _finalise(
+        self,
+        result: t.Any,
+        response: Response,
+        plan: _Prepared,
+        route: Route | None = None,
+    ) -> Response:
         """Turn whatever the handler returned into the outgoing response."""
         if isinstance(result, Response):
             result._templates = self._templates
             return result
+        response_model = route.response_model if route is not None else plan.response_model
+        if self.debug and response_model is not None and not _matches_model(result, response_model):
+            self.logger.warning(
+                "response does not match response_model %s: got %s",
+                _model_name(response_model),
+                type(result).__name__,
+            )
         if result is None:
             # Express style: the handler wrote to `res`.  A response that was
             # never touched means the handler forgot to answer.
@@ -611,14 +675,6 @@ class SlowAPI:
             return response
 
         payload = serialize(result, **plan.serialize_options) if self.auto_serialize else result
-        if self.debug and getattr(plan, "response_model", None) is not None:
-            rm = plan.response_model
-            if isinstance(rm, type) and not isinstance(result, rm):
-                self.logger.warning(
-                    "response does not match response_model %s: got %s",
-                    rm.__name__,
-                    type(result).__name__,
-                )
         if isinstance(payload, (bytes, str)) and not plan.serialize_options:
             response.send(payload)
         else:
