@@ -126,7 +126,7 @@ Add to `claude_desktop_config.json`:
   "mcpServers": {
     "slowfw": {
       "command": "python",
-      "args": ["-m", "slowfw", "mcp", "serve", "main:app"],
+      "args": ["-m", "slowfw", "mcp", "main:app"],
       "env": {}
     }
   }
@@ -142,7 +142,7 @@ In `.cursor/mcp.json`:
   "mcpServers": {
     "slowfw": {
       "command": "python",
-      "args": ["-m", "slowfw", "mcp", "serve", "main:app"]
+      "args": ["-m", "slowfw", "mcp", "main:app"]
     }
   }
 }
@@ -158,7 +158,7 @@ In `.vscode/mcp.json`:
     "slowfw": {
       "type": "stdio",
       "command": "python",
-      "args": ["-m", "slowfw", "mcp", "serve", "main:app"]
+      "args": ["-m", "slowfw", "mcp", "main:app"]
     }
   }
 }
@@ -171,21 +171,33 @@ or Streamable HTTP endpoint (`http://localhost:8000/mcp`).
 
 ### Streamable HTTP
 
-For remote servers, use the Streamable HTTP transport:
+For remote servers, use the Streamable HTTP transport. Replace the host with
+an address the client machine can reach and use HTTPS; `localhost` resolves on
+the client machine, not on the server:
 
 ```json
 {
   "mcpServers": {
     "slowfw": {
-      "url": "http://localhost:8000/mcp"
+      "url": "https://mcp.example.com/mcp"
     }
   }
 }
 ```
 
+When the client and server run on the same machine, `http://127.0.0.1:8000/mcp`
+is fine for local development. For remote access, terminate TLS in front of the
+server and require a bearer token with `MCPServer(auth_token=...)` (see the
+authentication section) so tool access is not left open.
+
 ### Troubleshooting
 
 - **stderr logging**: MCP servers log to stderr; stdout is reserved for JSON-RPC.
-- **Allowed origins**: Configure CORS origins when using Streamable HTTP with
-  browser-based clients.
+- **Allowed origins**: Browser-based clients need both controls. Set
+  `MCPServer(allowed_origins=["https://app.example.com"])` so the MCP endpoint
+  rejects other origins, and configure `CORSMiddleware` with matching origins,
+  the MCP headers (`Mcp-Session-Id`, `Mcp-Protocol-Version`, `Content-Type`,
+  `Accept`), and `expose_headers=["Mcp-Session-Id"]` so preflights pass and the
+  client can read and resend the session ID. CORS alone does not protect the
+  endpoint; `allowed_origins` does.
 - **Tool discovery**: Verify with `tools/list` JSON-RPC call after initialization.
