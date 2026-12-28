@@ -73,7 +73,7 @@ class InMemoryStore:
 
     def save(self, session_id: str, messages: t.Sequence[Message]) -> None:
         with self._lock:
-            if session_id not in self._sessions and len(self._sessions) >= self.max_sessions:
+            if self.max_sessions > 0 and session_id not in self._sessions and len(self._sessions) >= self.max_sessions:
                 oldest = next(iter(self._sessions))
                 del self._sessions[oldest]
             trimmed = (

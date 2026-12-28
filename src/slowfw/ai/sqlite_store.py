@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import os
 import threading
 import time
 import typing as t
@@ -30,6 +31,10 @@ class SQLiteMemoryStore:
         max_sessions: int = 10_000,
     ) -> None:
         self._path = str(path)
+        if max_messages < 0:
+            raise ValueError("max_messages must be >= 0")
+        if max_sessions < 0:
+            raise ValueError("max_sessions must be >= 0")
         self.max_messages = max_messages
         self.max_sessions = max_sessions
         self._lock = threading.Lock()
@@ -46,9 +51,15 @@ class SQLiteMemoryStore:
         self._conn.execute(
             "CREATE TABLE IF NOT EXISTS sessions ("
             "session_id TEXT PRIMARY KEY,"
-            "created_at REAL NOT NULL"
+            "created_at REAL NOT NULL,"
+            "generation INTEGER NOT NULL DEFAULT 0"
             ")"
         )
+        # Migrate older databases lacking the generation column.
+        try:
+            self._conn.execute("ALTER TABLE sessions ADD COLUMN generation INTEGER NOT NULL DEFAULT 0")
+        except sqlite3.OperationalError:
+            pass
         # Migrate any sessions that pre-date the sessions table.
         self._conn.execute(
             "INSERT OR IGNORE INTO sessions (session_id, created_at) "
@@ -58,6 +69,15 @@ class SQLiteMemoryStore:
         self._conn.commit()
         # Enforce configured caps against pre-existing stored histories.
         self._enforce_caps()
+        # Restrict database file permissions on multi-user hosts.
+        if self._path not in (":memory:",) and not self._path.startswith("file:"):
+            for suffix in ("", "-wal", "-shm", "-journal"):
+                p = self._path + suffix
+                if os.path.exists(p):
+                    try:
+                        os.chmod(p, 0o600)
+                    except OSError:
+                        pass
 
     def _serialize(self, msg: Message) -> str:
         d: dict[str, Any] = {
@@ -121,6 +141,9 @@ class SQLiteMemoryStore:
         # Remove leading orphaned tool results just in case.
         while trimmed and trimmed[0].role == "tool":
             trimmed.pop(0)
+        # Drop a trailing assistant tool-call whose results were trimmed.
+        while trimmed and trimmed[-1].role == "assistant" and getattr(trimmed[-1], "tool_calls", None):
+            trimmed.pop()
         return trimmed
 
     def load(self, session_id: str) -> list[Message]:
@@ -135,26 +158,45 @@ class SQLiteMemoryStore:
             msgs = self._trim_messages(msgs)
         return msgs
 
-    def save(self, session_id: str, messages: t.Sequence[Message]) -> None:
-        msgs = list(messages)
-        # Avoid evicting an existing session for an empty save.
-        if not msgs:
-            # Still record the session if it's new? Per review, avoid erasing.
-            # Just do nothing for empty saves to prevent data loss.
-            return
+    def generation(self, session_id: str) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT generation FROM sessions WHERE session_id = ?", (session_id,)
+            ).fetchone()
+        return int(row[0]) if row is not None else 0
 
+    def save(
+        self,
+        session_id: str,
+        messages: t.Sequence[Message],
+        *,
+        expected_generation: int | None = None,
+    ) -> None:
+        msgs = list(messages)
+        if not msgs:
+            return
         trimmed = self._trim_messages(msgs)
 
         with self._lock:
             try:
                 self._conn.execute("BEGIN")
-                # Determine whether this is a new session.
                 exists = (
                     self._conn.execute(
                         "SELECT 1 FROM sessions WHERE session_id = ?", (session_id,)
                     ).fetchone()
                     is not None
                 )
+                current_gen = 0
+                if exists:
+                    row = self._conn.execute(
+                        "SELECT generation FROM sessions WHERE session_id = ?", (session_id,)
+                    ).fetchone()
+                    if row is not None:
+                        current_gen = int(row[0])
+                if expected_generation is not None and expected_generation != current_gen:
+                    self._conn.rollback()
+                    return
+                new_gen = current_gen + 1
 
                 # Enforce session cap for new sessions, evicting oldest by creation time.
                 if not exists and self.max_sessions > 0:
@@ -170,8 +212,13 @@ class SQLiteMemoryStore:
 
                 if not exists:
                     self._conn.execute(
-                        "INSERT INTO sessions (session_id, created_at) VALUES (?, ?)",
-                        (session_id, time.time()),
+                        "INSERT INTO sessions (session_id, created_at, generation) VALUES (?, ?, ?)",
+                        (session_id, time.time(), new_gen),
+                    )
+                else:
+                    self._conn.execute(
+                        "UPDATE sessions SET generation = ? WHERE session_id = ?",
+                        (new_gen, session_id),
                     )
 
                 # Clear existing
@@ -182,6 +229,14 @@ class SQLiteMemoryStore:
                         (session_id, idx, self._serialize(msg)),
                     )
                 self._conn.commit()
+                if self._path not in (":memory:",) and not self._path.startswith("file:"):
+                    for suffix in ("", "-wal", "-shm", "-journal"):
+                        p = self._path + suffix
+                        if os.path.exists(p):
+                            try:
+                                os.chmod(p, 0o600)
+                            except OSError:
+                                pass
             except Exception:
                 self._conn.rollback()
                 raise
