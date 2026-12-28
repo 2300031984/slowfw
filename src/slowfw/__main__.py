@@ -92,9 +92,11 @@ def _cmd_graph(args: argparse.Namespace) -> int:
     """Print a Mermaid flowchart of the route table."""
     app = _load_app(args.app)
     print("graph TD")
-    for route in sorted(app.routes, key=lambda r: (r.path, r.method)):
-        slug = "".join(c if c.isalnum() else "_" for c in f"{route.method}_{route.path}")
-        node_id = "n_" + (slug.strip("_") or "root")
+    routes = sorted(app.routes, key=lambda r: (r.path, r.method))
+    for index, route in enumerate(routes):
+        # A positional ID is deterministic and cannot collide when different
+        # paths normalise to the same punctuation-free slug.
+        node_id = f"n_{index}"
         label = f"{route.method} {route.path}".replace('"', "'")
         print(f'    {node_id}["{label}"]')
     return 0
