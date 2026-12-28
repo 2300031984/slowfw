@@ -214,8 +214,11 @@ class MCPServer:
         self._sessions: dict[str, _SessionState] = {}
         self._lock = threading.Lock()
         self._app: SlowAPI | None = None
-        #: Pending server-to-client notifications.
-        self._notifications: list[dict[str, t.Any]] = []
+        #: Pending server-to-client notifications as ``(sequence, payload)``.
+        self._notifications: list[tuple[int, dict[str, t.Any]]] = []
+        self._notification_seq = 0
+        # Cursor for consumers without a session (e.g. stdio).
+        self._anonymous_cursor = 0
         self._notification_lock = threading.Lock()
         # Set once the server starts serving requests; registrations made
         # before that are part of the initial listing and need no event.
@@ -328,7 +331,8 @@ class MCPServer:
         if params is not None:
             msg["params"] = copy.deepcopy(params)
         with self._notification_lock:
-            self._notifications.append(msg)
+            self._notification_seq += 1
+            self._notifications.append((self._notification_seq, msg))
             # Bound the log so a long-running server cannot grow it without limit.
             if len(self._notifications) > 256:
                 del self._notifications[: len(self._notifications) - 256]
@@ -339,20 +343,19 @@ class MCPServer:
         When ``session_id`` is given, only notifications queued since that
         session's last drain are returned, so each connected client receives
         every notification instead of the first consumer clearing the queue.
+        Without a session, a single shared cursor is used (stdio transport).
         """
+        state = self._get_session(session_id) if session_id else None
         with self._notification_lock:
             log = list(self._notifications)
-        if session_id:
-            state = self._get_session(session_id)
+            latest = self._notification_seq
             if state is not None:
-                cursor = getattr(state, "notification_cursor", 0)
-                # Adjust cursor if the log was trimmed.
-                if cursor > len(log):
-                    cursor = 0
-                out = log[cursor:]
-                state.notification_cursor = len(log)
-                return [copy.deepcopy(m) for m in out]
-        return [copy.deepcopy(m) for m in log]
+                cursor = state.notification_cursor
+                state.notification_cursor = latest
+            else:
+                cursor = self._anonymous_cursor
+                self._anonymous_cursor = latest
+        return [copy.deepcopy(msg) for seq, msg in log if seq > cursor]
 
     # ------------------------------------------------------------ sessions
 
@@ -660,6 +663,7 @@ class MCPServer:
         # listing, so do not queue list_changed notifications for them.
         with self._notification_lock:
             self._notifications.clear()
+            self._anonymous_cursor = self._notification_seq
         endpoint = "/" + path.strip("/") if path.strip("/") else "/mcp"
         mcp = self
 
@@ -703,7 +707,10 @@ class MCPServer:
             wants_sse = "text/event-stream" in accept and "application/json" not in accept
             if wants_sse:
                 headers = {"mcp-session-id": new_sid} if new_sid else {}
-                events = [SSEEvent(event="message", data=msg) for msg in mcp.drain_notifications(new_sid)]
+                events = [
+                    SSEEvent(event="message", data=msg)
+                    for msg in mcp.drain_notifications(new_sid or sid)
+                ]
                 events.append(SSEEvent(event="message", data=reply))
                 return EventSourceResponse(events, headers=headers)
             return res.json(reply, 200)
