@@ -453,7 +453,8 @@ class TestAgentRuntime:
         store = InMemoryStore(max_messages=0)
         msgs = [Message(role="user", content=f"m{i}") for i in range(5)]
         store.save("s1", msgs)
-        assert len(store.load("s1")) == 5
+        loaded = store.load("s1")
+        assert [m.content for m in loaded] == [f"m{i}" for i in range(5)]
 
     def test_memory_retention_bounded(self) -> None:
         from slowfw.ai.agent import InMemoryStore, Message
@@ -462,8 +463,7 @@ class TestAgentRuntime:
         msgs = [Message(role="user", content=f"m{i}") for i in range(5)]
         store.save("s1", msgs)
         loaded = store.load("s1")
-        assert len(loaded) == 3
-        assert loaded[0].content == "m2"
+        assert [m.content for m in loaded] == ["m2", "m3", "m4"]
 
     def test_memory_retention_clear(self) -> None:
         from slowfw.ai.agent import InMemoryStore, Message
@@ -490,12 +490,13 @@ class TestAgentRuntime:
         ]
         store.save("s1", msgs)
         loaded = store.load("s1")
-        assert len(loaded) == 4
-        # With cap of 2, trims to last 2
+        assert [m.role for m in loaded] == ["user", "assistant", "tool", "assistant"]
+        # With cap of 2, trims to last 2 then drops the orphaned tool result,
+        # leaving only the final assistant message.
         store2 = InMemoryStore(max_messages=2)
         store2.save("s1", msgs)
         loaded2 = store2.load("s1")
-        assert len(loaded2) == 2
+        assert [m.content for m in loaded2] == ["It is 21C"]
 
     def test_memory_retention_sessions_isolated(self) -> None:
         from slowfw.ai.agent import InMemoryStore, Message
