@@ -69,9 +69,13 @@ def _matches_model(value: t.Any, model: t.Any) -> bool:
     if origin in (list, set, frozenset, tuple):
         if not isinstance(value, origin):
             return False
-        if origin is tuple and len(args) == 2 and args[1] is Ellipsis:
-            return all(_matches_model(item, args[0]) for item in value)
-        if origin is tuple and args and len(args) == len(value):
+        if origin is tuple:
+            if not args:
+                return True
+            if len(args) == 2 and args[1] is Ellipsis:
+                return all(_matches_model(item, args[0]) for item in value)
+            if len(value) != len(args):
+                return False
             return all(_matches_model(item, arg) for item, arg in zip(value, args, strict=False))
         return all(_matches_model(item, args[0]) for item in value) if args else True
     if origin is dict:
