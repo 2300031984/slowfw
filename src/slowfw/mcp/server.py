@@ -211,9 +211,15 @@ class MCPServer:
         self.allowed_origins = set(allowed_origins) if allowed_origins is not None else None
         self.require_session = require_session
         self.session_ttl = session_ttl
-        if auth_token is not None and not auth_token:
-            raise ConfigurationError("auth_token must not be empty")
+        if auth_token is not None:
+            if not auth_token:
+                raise ConfigurationError("auth_token must not be empty")
+            try:
+                auth_token.encode("ascii")
+            except UnicodeEncodeError as exc:
+                raise ConfigurationError("auth_token must be ASCII") from exc
         self.auth_token = auth_token
+        self._auth_token_bytes = auth_token.encode("ascii") if auth_token is not None else None
         self._sessions: dict[str, _SessionState] = {}
         self._lock = threading.Lock()
         self._app: SlowAPI | None = None
@@ -598,7 +604,15 @@ class MCPServer:
         parts = auth.split(None, 1)
         scheme = parts[0].lower() if parts else ""
         token = parts[1].strip() if len(parts) == 2 else ""
-        return scheme == "bearer" and hmac.compare_digest(token, self.auth_token)
+        if scheme != "bearer" or not token:
+            return False
+        try:
+            provided = token.encode("ascii")
+        except UnicodeEncodeError:
+            # compare_digest raises TypeError on non-ASCII strings; treat as a
+            # malformed credential and reject with 401 instead of erroring.
+            return False
+        return hmac.compare_digest(provided, self._auth_token_bytes)
 
     def mount(
         self,

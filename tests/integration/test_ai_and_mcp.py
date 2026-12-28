@@ -699,6 +699,8 @@ class TestMCPServer:
     def test_mcp_bearer_auth_protects_all_http_routes(self, make_client) -> None:
         with pytest.raises(ConfigurationError):
             MCPServer(auth_token="")
+        with pytest.raises(ConfigurationError):
+            MCPServer(auth_token="s\u00e9cret")
         app = SlowAPI()
         mcp = MCPServer(name="auth-demo", auth_token="secret-token")
         app.mount_mcp(mcp, path="/mcp")
@@ -713,6 +715,13 @@ class TestMCPServer:
         assert client.get("/.well-known/mcp.json").status_code == 401
         assert (
             client.post("/mcp", headers={"authorization": "Bearer wrong"}, json=payload).status_code
+            == 401
+        )
+        # Non-ASCII bearer values are malformed: 401, never a 500 TypeError.
+        assert (
+            client.post(
+                "/mcp", headers={"authorization": "Bearer s\u00e9cret"}, json=payload
+            ).status_code
             == 401
         )
 
