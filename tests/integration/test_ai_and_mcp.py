@@ -581,7 +581,10 @@ class TestMCPServer:
         plist = client.post(
             "/mcp", json={"jsonrpc": "2.0", "id": 17, "method": "prompts/list"}
         ).json()
-        args = plist["result"]["prompts"][0]["arguments"]
+        prompt_entry = next(
+            p for p in plist["result"]["prompts"] if p["name"] == "review_prompt"
+        )
+        args = prompt_entry["arguments"]
         arg_names = [a["name"] for a in args]
         assert "code" in arg_names
         assert "focus" in arg_names
