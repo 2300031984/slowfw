@@ -169,6 +169,7 @@ class _SessionState:
     protocol_version: str = DEFAULT_PROTOCOL_VERSION
     client_info: dict[str, t.Any] = field(default_factory=dict)
     log_level: str = "info"
+    notification_cursor: int = 0
 
 
 def _jsonrpc_result(req_id: t.Any, result: t.Any) -> dict[str, t.Any]:
@@ -328,13 +329,30 @@ class MCPServer:
             msg["params"] = copy.deepcopy(params)
         with self._notification_lock:
             self._notifications.append(msg)
+            # Bound the log so a long-running server cannot grow it without limit.
+            if len(self._notifications) > 256:
+                del self._notifications[: len(self._notifications) - 256]
 
-    def drain_notifications(self) -> list[dict[str, t.Any]]:
-        """Return and clear pending notifications."""
+    def drain_notifications(self, session_id: str | None = None) -> list[dict[str, t.Any]]:
+        """Return pending notifications for a client.
+
+        When ``session_id`` is given, only notifications queued since that
+        session's last drain are returned, so each connected client receives
+        every notification instead of the first consumer clearing the queue.
+        """
         with self._notification_lock:
-            out = list(self._notifications)
-            self._notifications.clear()
-            return out
+            log = list(self._notifications)
+        if session_id:
+            state = self._get_session(session_id)
+            if state is not None:
+                cursor = getattr(state, "notification_cursor", 0)
+                # Adjust cursor if the log was trimmed.
+                if cursor > len(log):
+                    cursor = 0
+                out = log[cursor:]
+                state.notification_cursor = len(log)
+                return [copy.deepcopy(m) for m in out]
+        return [copy.deepcopy(m) for m in log]
 
     # ------------------------------------------------------------ sessions
 
@@ -685,7 +703,7 @@ class MCPServer:
             wants_sse = "text/event-stream" in accept and "application/json" not in accept
             if wants_sse:
                 headers = {"mcp-session-id": new_sid} if new_sid else {}
-                events = [SSEEvent(event="message", data=msg) for msg in mcp.drain_notifications()]
+                events = [SSEEvent(event="message", data=msg) for msg in mcp.drain_notifications(new_sid)]
                 events.append(SSEEvent(event="message", data=reply))
                 return EventSourceResponse(events, headers=headers)
             return res.json(reply, 200)
@@ -707,7 +725,7 @@ class MCPServer:
                         "protocolVersion": DEFAULT_PROTOCOL_VERSION,
                     },
                 )
-                for msg in mcp.drain_notifications():
+                for msg in mcp.drain_notifications(req.get("mcp-session-id")):
                     yield SSEEvent(event="message", data=msg)
 
             return EventSourceResponse(notify_stream(), headers=headers)
