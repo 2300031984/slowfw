@@ -562,6 +562,8 @@ class TestMCPServer:
         assert prompt_bad["id"] == 15
         assert prompt_bad["error"]["code"] == -32602
         assert "message" in prompt_bad["error"]
+        assert isinstance(prompt_bad["error"]["message"], str) and prompt_bad["error"]["message"]
+        assert prompt_bad["jsonrpc"] == "2.0"
 
         # Unknown prompt name
         prompt_unknown = client.post(
@@ -576,6 +578,8 @@ class TestMCPServer:
         assert prompt_unknown["id"] == 16
         assert prompt_unknown["error"]["code"] == -32601
         assert "message" in prompt_unknown["error"]
+        assert isinstance(prompt_unknown["error"]["message"], str) and prompt_unknown["error"]["message"]
+        assert prompt_unknown["jsonrpc"] == "2.0"
 
         # prompts/list includes arguments metadata
         plist = client.post(
