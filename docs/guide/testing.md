@@ -289,11 +289,15 @@ agent = Agent(
     approval_hook=deny_all,
 )
 
+calls = []
+
 @agent.tool(require_approval=True)
 def delete_file(path: str) -> str:
     """Delete a file."""
+    calls.append(path)
     return f"deleted {path}"
 
 result = agent.run_sync("Do something risky")
-assert result.status in ("approval_required", "error")
+assert result.status == "approval_required"
+assert calls == []
 ```
