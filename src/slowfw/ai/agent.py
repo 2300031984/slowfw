@@ -15,7 +15,6 @@ Supports:
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import inspect
 import json
 import threading
@@ -276,29 +275,43 @@ class Agent:
         if self.stream_deadline_seconds is not None:
             deadline_at = time.monotonic() + self.stream_deadline_seconds
 
+        def _remaining() -> float | None:
+            if deadline_at is None:
+                return None
+            return deadline_at - time.monotonic()
+
+        async def _await_with_deadline(awaitable: t.Awaitable[t.Any]) -> t.Any:
+            # asyncio.wait_for works on Python 3.10 (asyncio.timeout is 3.11+).
+            remaining = _remaining()
+            if remaining is None:
+                return await awaitable
+            return await asyncio.wait_for(awaitable, timeout=max(0.0, remaining))
+
         astream = getattr(self.provider, "astream", None)
         stream: t.Any = None
         if astream is not None and (
             inspect.isasyncgenfunction(astream) or is_async_callable(astream)
         ):
-            stream = astream(
-                messages,
-                tools=tool_schemas,
-                temperature=self.temperature,
-                response_format=response_format,
-            )
-            if inspect.isawaitable(stream):
-                stream = await stream
+            try:
+                stream = astream(
+                    messages,
+                    tools=tool_schemas,
+                    temperature=self.temperature,
+                    response_format=response_format,
+                )
+                if inspect.isawaitable(stream):
+                    stream = await _await_with_deadline(stream)
+            except (asyncio.TimeoutError, TimeoutError):
+                if deadline_at is not None and time.monotonic() >= deadline_at:
+                    return LLMResponse(content="", finish_reason="timeout", usage=Usage())
+                raise
         if stream is None or not hasattr(stream, "__aiter__"):
             # Fallback to complete, obeying the configured stream deadline.
             try:
-                async with (
-                    asyncio.timeout(self.stream_deadline_seconds)
-                    if self.stream_deadline_seconds is not None
-                    else contextlib.nullcontext()
-                ):
-                    resp = await self._call_provider(messages, tool_schemas, response_format)
-            except TimeoutError:
+                resp = await _await_with_deadline(
+                    self._call_provider(messages, tool_schemas, response_format)
+                )
+            except (asyncio.TimeoutError, TimeoutError):
                 if deadline_at is not None and time.monotonic() >= deadline_at:
                     return LLMResponse(content="", finish_reason="timeout", usage=Usage())
                 raise
@@ -316,32 +329,37 @@ class Agent:
         finish_reason: str | None = None
         usage: t.Any = None
         try:
-            async with (
-                asyncio.timeout(self.stream_deadline_seconds)
-                if self.stream_deadline_seconds is not None
-                else contextlib.nullcontext()
-            ):
-                async for chunk in stream:
-                    if chunk.delta:
-                        content_parts.append(chunk.delta)
-                        if emit is not None:
-                            await emit(
-                                AgentEvent(
-                                    event="text_delta",
-                                    data={
-                                        "run_id": run_id,
-                                        "step": step_num,
-                                        "delta": chunk.delta,
-                                    },
-                                )
+            while True:
+                remaining = _remaining()
+                if remaining is not None and remaining <= 0:
+                    raise asyncio.TimeoutError()
+                try:
+                    if remaining is None:
+                        chunk = await stream.__anext__()
+                    else:
+                        chunk = await asyncio.wait_for(stream.__anext__(), timeout=remaining)
+                except StopAsyncIteration:
+                    break
+                if chunk.delta:
+                    content_parts.append(chunk.delta)
+                    if emit is not None:
+                        await emit(
+                            AgentEvent(
+                                event="text_delta",
+                                data={
+                                    "run_id": run_id,
+                                    "step": step_num,
+                                    "delta": chunk.delta,
+                                },
                             )
-                    if chunk.tool_calls:
-                        tool_calls.extend(chunk.tool_calls)
-                    if chunk.finish_reason:
-                        finish_reason = chunk.finish_reason
-                    if chunk.usage is not None:
-                        usage = chunk.usage
-        except TimeoutError:
+                        )
+                if chunk.tool_calls:
+                    tool_calls.extend(chunk.tool_calls)
+                if chunk.finish_reason:
+                    finish_reason = chunk.finish_reason
+                if chunk.usage is not None:
+                    usage = chunk.usage
+        except (asyncio.TimeoutError, TimeoutError):
             if deadline_at is None or time.monotonic() < deadline_at:
                 # A provider-raised TimeoutError before the deadline is a
                 # provider failure, not our stream-deadline expiry.
