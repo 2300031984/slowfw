@@ -97,7 +97,9 @@ def _cmd_graph(args: argparse.Namespace) -> int:
         # A positional ID is deterministic and cannot collide when different
         # paths normalise to the same punctuation-free slug.
         node_id = f"n_{index}"
-        label = f"{route.method} {route.path}".replace('"', "#quot;")
+        label = f"{route.method} {route.path}"
+        label = label.replace("#", "#35;")
+        label = label.replace('"', "#quot;").replace("<", "#lt;").replace(">", "#gt;")
         print(f'    {node_id}["{label}"]')
     return 0
 

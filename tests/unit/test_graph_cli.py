@@ -46,3 +46,28 @@ def test_graph_escapes_double_quotes_in_labels(monkeypatch, capsys) -> None:
     out = capsys.readouterr().out
     assert 'GET /a#quot;b' in out
     assert "GET /a'b" in out
+
+
+def test_graph_escapes_literal_hashes_and_brackets_in_labels(monkeypatch, capsys) -> None:
+    app = SlowAPI(docs_url=None, redoc_url=None, openapi_url=None)
+
+    @app.get('/a"b')
+    def get_a_double_quote_b() -> dict:
+        return {}
+
+    @app.get("/a#quot;b")
+    def get_a_literal_hash_b() -> dict:
+        return {}
+
+    @app.get("/a<br>b")
+    def get_a_bracket_b() -> dict:
+        return {}
+
+    monkeypatch.setattr(cli, "_load_app", lambda spec: app)
+    rc = cli._cmd_graph(types.SimpleNamespace(app="demo:app"))
+    assert rc == 0
+
+    out = capsys.readouterr().out
+    assert 'GET /a#quot;b' in out
+    assert "GET /a#35;quot;b" in out
+    assert "GET /a#lt;br#gt;b" in out
