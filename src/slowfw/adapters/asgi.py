@@ -1,9 +1,15 @@
 """ASGI adapter -- uvicorn, hypercorn, daphne, granian.
 
-Implements the ``lifespan`` and ``http`` scopes.  Sync handlers reached through
-this adapter are offloaded to a worker thread by
+Implements the ``lifespan``, ``http`` and ``websocket`` scopes.  Sync handlers
+reached through this adapter are offloaded to a worker thread by
 :class:`~slowfw.middleware.base.AsyncExecutor`, so a blocking handler slows
 itself down and nothing else.
+
+WebSocket support is echo-only: connections are accepted on every path and
+frames are echoed back.  It does not run the application's HTTP middleware
+or route guards, so it is intended for development and simple echo endpoints;
+production deployments that need authenticated WebSockets should front the
+application with an authenticating proxy or implement a dedicated handler.
 """
 
 from __future__ import annotations
