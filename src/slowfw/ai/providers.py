@@ -892,7 +892,7 @@ class GeminiProvider:
 
         text_parts: list[str] = []
         tool_calls: list[ToolCall] = []
-        for idx, part in enumerate(parts):
+        for part in parts:
             if "text" in part:
                 text_parts.append(str(part["text"]))
             elif "functionCall" in part:
@@ -1131,7 +1131,7 @@ class GeminiProvider:
         finally:
             try:
                 resp.close()
-            except Exception:
+            except Exception:  # noqa: S110
                 pass
 
         if latest_usage is not None:
