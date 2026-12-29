@@ -55,7 +55,13 @@ class MemoryStore(t.Protocol):
     """Persistence contract for multi-turn agent conversation history."""
 
     def load(self, session_id: str) -> list[Message]: ...
-    def save(self, session_id: str, messages: t.Sequence[Message]) -> None: ...
+    def save(
+        self,
+        session_id: str,
+        messages: t.Sequence[Message],
+        *,
+        expected_generation: int | None = None,
+    ) -> None: ...
     def clear(self, session_id: str) -> None: ...
 
 
@@ -76,9 +82,19 @@ class InMemoryStore:
         with self._lock:
             return list(self._sessions.get(session_id, ()))
 
-    def save(self, session_id: str, messages: t.Sequence[Message]) -> None:
+    def save(
+        self,
+        session_id: str,
+        messages: t.Sequence[Message],
+        *,
+        expected_generation: int | None = None,
+    ) -> None:
         with self._lock:
-            if self.max_sessions > 0 and session_id not in self._sessions and len(self._sessions) >= self.max_sessions:
+            if (
+                self.max_sessions > 0
+                and session_id not in self._sessions
+                and len(self._sessions) >= self.max_sessions
+            ):
                 oldest = next(iter(self._sessions))
                 del self._sessions[oldest]
             trimmed = (
@@ -273,9 +289,7 @@ class Agent:
             # Do not persist the system prompt repeatedly across turns.
             non_system = [m for m in messages if m.role != "system"]
             if expected_generation is not None:
-                self.memory.save(
-                    session_id, non_system, expected_generation=expected_generation
-                )
+                self.memory.save(session_id, non_system, expected_generation=expected_generation)
             else:
                 self.memory.save(session_id, non_system)
 
@@ -505,9 +519,21 @@ class Agent:
                     )
                     return result
 
-            self._save_memory(
-                session_id, messages, expected_generation=loaded_generation
-            )
+            # Persist off the event loop so a blocking SQLite store cannot
+            # stall other tasks or defeat timeout_seconds.
+            from ..concurrency import run_in_threadpool
+
+            try:
+                await run_in_threadpool(
+                    self._save_memory,
+                    session_id,
+                    messages,
+                    expected_generation=loaded_generation,
+                )
+            except MemoryConflictError as exc:
+                # Report and propagate the conflict so callers can observe it.
+                await _emit("error", {"run_id": run_id, "status": "error", "error": str(exc)})
+                raise
             duration_ms = round((time.perf_counter() - started) * 1000, 2)
             result = AgentRunResult(
                 run_id=run_id,

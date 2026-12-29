@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import sqlite3
 import stat
+import sys
 import threading
 
 import pytest
@@ -52,10 +53,7 @@ def test_trim_cap_respected_for_oversized_exchange(tmp_path):
                 content="",
                 tool_calls=[ToolCall(id="t1", name="fn", arguments={})],
             )
-        ] + [
-            Message(role="tool", content=f"r{i}", tool_call_id="t1", name="fn")
-            for i in range(6)
-        ]
+        ] + [Message(role="tool", content=f"r{i}", tool_call_id="t1", name="fn") for i in range(6)]
         store.save("s1", msgs)
         loaded = store.load("s1")
         assert len(loaded) <= 2
@@ -203,14 +201,16 @@ def test_file_permissions_are_private(tmp_path):
             store.save("s1", [Message(role="user", content="secret")])
         finally:
             store.close()
-        assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+        if sys.platform != "win32":
+            assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
 
         store2 = SQLiteMemoryStore(literal_uri)
         try:
             store2.save("s1", [Message(role="user", content="secret")])
         finally:
             store2.close()
-        assert stat.S_IMODE(os.stat(literal_uri).st_mode) == 0o600
+        if sys.platform != "win32":
+            assert stat.S_IMODE(os.stat(literal_uri).st_mode) == 0o600
     finally:
         os.umask(old_umask)
 
@@ -269,7 +269,7 @@ def test_generation_not_reused_after_clear(tmp_path):
         store.save("s1", [Message(role="user", content="v1")])
         store.clear("s1")
         store.save("s1", [Message(role="user", content="v2")])
-        assert store.generation("s1") == 2
+        assert store.generation("s1") == 3
         with pytest.raises(MemoryConflictError):
             store.save(
                 "s1",
@@ -375,7 +375,9 @@ def test_agent_detects_concurrent_turn_conflict(tmp_path):
             return super().complete(messages, **kwargs)
 
     try:
-        memory.save("s1", [Message(role="user", content="earlier"), Message(role="assistant", content="ok")])
+        memory.save(
+            "s1", [Message(role="user", content="earlier"), Message(role="assistant", content="ok")]
+        )
         provider = RacingProvider(responses=["reply"])
         agent = Agent(provider=provider, memory=memory)
         with pytest.raises(MemoryConflictError):

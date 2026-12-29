@@ -141,8 +141,7 @@ class SQLiteMemoryStore:
         }
         if getattr(msg, "tool_calls", None):
             d["tool_calls"] = [
-                {"id": tc.id, "name": tc.name, "arguments": tc.arguments}
-                for tc in msg.tool_calls
+                {"id": tc.id, "name": tc.name, "arguments": tc.arguments} for tc in msg.tool_calls
             ]
         if getattr(msg, "tool_call_id", None) is not None:
             d["tool_call_id"] = msg.tool_call_id
@@ -218,8 +217,16 @@ class SQLiteMemoryStore:
     def load_with_generation(self, session_id: str) -> tuple[list[Message], int]:
         """Load history together with the generation to pass to ``save()``."""
         with self._lock:
-            msgs = self._read_rows_locked(session_id)
-            generation = self._current_generation_locked(session_id)
+            # Read history and generation from one snapshot so a concurrent
+            # writer cannot change the generation between the two reads.
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                msgs = self._read_rows_locked(session_id)
+                generation = self._current_generation_locked(session_id)
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
         if self.max_messages > 0 and len(msgs) > self.max_messages:
             msgs = self._trim_messages(msgs)
         return msgs, generation
@@ -323,8 +330,14 @@ class SQLiteMemoryStore:
                 self._conn.execute("BEGIN IMMEDIATE")
                 self._conn.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
                 self._conn.execute("DELETE FROM sessions WHERE session_id = ?", (session_id,))
-                # Keep the revision row so a recreated session cannot reuse an
-                # old generation number.
+                # Advance the durable revision so a stale save after clear
+                # conflicts instead of resurrecting the old history.
+                current_gen = self._current_generation_locked(session_id)
+                self._conn.execute(
+                    "INSERT INTO revisions (session_id, generation) VALUES (?, ?) "
+                    "ON CONFLICT(session_id) DO UPDATE SET generation = excluded.generation",
+                    (session_id, current_gen + 1),
+                )
                 self._conn.commit()
             except Exception:
                 self._conn.rollback()
@@ -345,15 +358,14 @@ class SQLiteMemoryStore:
                 # Trim messages in sessions exceeding max_messages.
                 if self.max_messages > 0:
                     session_ids = [
-                        r[0] for r in self._conn.execute("SELECT session_id FROM sessions").fetchall()
+                        r[0]
+                        for r in self._conn.execute("SELECT session_id FROM sessions").fetchall()
                     ]
                     for sid in session_ids:
                         msgs = self._read_rows_locked(sid)
                         if len(msgs) > self.max_messages:
                             trimmed = self._trim_messages(msgs)
-                            self._conn.execute(
-                                "DELETE FROM messages WHERE session_id = ?", (sid,)
-                            )
+                            self._conn.execute("DELETE FROM messages WHERE session_id = ?", (sid,))
                             for idx, msg in enumerate(trimmed):
                                 self._conn.execute(
                                     "INSERT INTO messages (session_id, idx, data) VALUES (?, ?, ?)",
