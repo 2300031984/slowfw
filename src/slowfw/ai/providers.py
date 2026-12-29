@@ -18,7 +18,9 @@ import os
 import re
 import typing as t
 import urllib.error
+import urllib.parse
 import urllib.request
+import uuid
 from dataclasses import dataclass, field
 
 from ..concurrency import run_in_threadpool
@@ -609,11 +611,16 @@ _GEMINI_UNSUPPORTED_SCHEMA_KEYS = frozenset(
 )
 
 
-def _gemini_schema(schema: t.Any, defs: dict[str, t.Any] | None = None) -> t.Any:
+def _gemini_schema(
+    schema: t.Any,
+    defs: dict[str, t.Any] | None = None,
+    _seen_refs: frozenset[str] = frozenset(),
+) -> t.Any:
     """Convert a JSON Schema fragment into a Gemini-compatible schema.
 
     Resolves local ``$ref`` pointers, inlines ``$defs``/``definitions``,
-    uppercases primitive type names, and drops keywords Gemini rejects.
+    uppercases primitive type names, preserves nullability, breaks recursive
+    reference cycles, and drops keywords Gemini rejects.
     """
     if not isinstance(schema, dict):
         return schema
@@ -626,36 +633,71 @@ def _gemini_schema(schema: t.Any, defs: dict[str, t.Any] | None = None) -> t.Any
     if isinstance(ref, str):
         name = ref.rsplit("/", 1)[-1]
         target = defs.get(name)
-        if isinstance(target, dict):
-            return _gemini_schema(target, defs)
-        return {}
+        if isinstance(target, dict) and name not in _seen_refs:
+            resolved = _gemini_schema(target, defs, _seen_refs | {name})
+        else:
+            # Unknown or recursive reference: stop without recursing forever.
+            resolved = {}
+        siblings = {
+            key: value
+            for key, value in schema.items()
+            if key != "$ref" and key not in _GEMINI_UNSUPPORTED_SCHEMA_KEYS
+        }
+        if siblings:
+            resolved = {**resolved, **_gemini_schema(siblings, defs, _seen_refs)}
+        return resolved
     out: dict[str, t.Any] = {}
     for key, value in schema.items():
         if key in _GEMINI_UNSUPPORTED_SCHEMA_KEYS:
             continue
         if key == "type" and isinstance(value, str):
             out[key] = value.upper()
-        elif key == "anyOf" or key == "oneOf":
-            variants = [_gemini_schema(v, defs) for v in value] if isinstance(value, list) else []
-            non_null = [v for v in variants if v.get("type") != "NULL"]
+        elif key == "type" and isinstance(value, list):
+            non_null = [v for v in value if v != "null"]
+            if "null" in value:
+                out["nullable"] = True
+            if len(non_null) == 1 and isinstance(non_null[0], str):
+                out["type"] = non_null[0].upper()
+            elif non_null:
+                out["anyOf"] = [
+                    {"type": v.upper()} if isinstance(v, str) else v for v in non_null
+                ]
+        elif key in ("anyOf", "oneOf"):
+            variants = (
+                [_gemini_schema(v, defs, _seen_refs) for v in value]
+                if isinstance(value, list)
+                else []
+            )
+            has_null = any(isinstance(v, dict) and v.get("type") == "NULL" for v in variants)
+            non_null = [
+                v for v in variants if not (isinstance(v, dict) and v.get("type") == "NULL")
+            ]
+            if has_null:
+                out["nullable"] = True
             if len(non_null) == 1:
                 out.update(non_null[0])
+                if has_null:
+                    out["nullable"] = True
+            elif non_null:
+                out["anyOf"] = non_null
             else:
-                out["anyOf"] = variants
+                out["nullable"] = True
         elif key == "properties" and isinstance(value, dict):
-            out[key] = {name: _gemini_schema(sub, defs) for name, sub in value.items()}
+            out[key] = {
+                name: _gemini_schema(sub, defs, _seen_refs) for name, sub in value.items()
+            }
         elif key == "items":
-            out[key] = _gemini_schema(value, defs)
+            out[key] = _gemini_schema(value, defs, _seen_refs)
         elif key == "allOf" and isinstance(value, list):
             merged: dict[str, t.Any] = {"type": "OBJECT", "properties": {}}
             for sub in value:
-                conv = _gemini_schema(sub, defs)
+                conv = _gemini_schema(sub, defs, _seen_refs)
                 if conv.get("type"):
                     merged["type"] = conv["type"]
                 merged.setdefault("properties", {}).update(conv.get("properties") or {})
                 if conv.get("required"):
                     merged.setdefault("required", []).extend(conv["required"])
-                for extra_key in ("description", "nullable"):
+                for extra_key in ("description", "nullable", "enum", "items"):
                     if extra_key in conv:
                         merged[extra_key] = conv[extra_key]
             out.update(merged)
@@ -707,6 +749,13 @@ class GeminiProvider:
         self.model = model
         self.api_key = api_key if api_key is not None else os.environ.get("GEMINI_API_KEY")
         self.base_url = base_url.rstrip("/")
+        parsed_url = urllib.parse.urlsplit(self.base_url)
+        loopback = parsed_url.hostname in {"localhost", "127.0.0.1", "::1"}
+        if parsed_url.scheme.lower() != "https" and not (parsed_url.scheme == "http" and loopback):
+            raise ConfigurationError(
+                "GeminiProvider requires an https:// base_url so the API key is never "
+                "sent over plain HTTP."
+            )
         self.timeout = timeout
         self.extra_headers = dict(headers or {})
         if not self.api_key:
@@ -716,6 +765,12 @@ class GeminiProvider:
             )
 
     # ------------------------------------------------------------------ helpers
+
+    def _redact(self, text: str) -> str:
+        """Remove the API key from error text before it reaches callers or logs."""
+        if self.api_key:
+            text = text.replace(self.api_key, "[REDACTED]")
+        return text
 
     def _gemini_contents(
         self, messages: t.Sequence[Message]
@@ -903,9 +958,14 @@ class GeminiProvider:
                 signature = part.get("thoughtSignature")
                 if isinstance(signature, str) and signature:
                     metadata["gemini_thought_signature"] = signature
+                call_id = str(fc.get("id") or "")
+                if not call_id:
+                    # Upstream omits IDs on some models; generate a unique
+                    # synthetic ID so tool results can be correlated locally.
+                    call_id = f"gemini_call_{uuid.uuid4().hex}"
                 tool_calls.append(
                     ToolCall(
-                        id=str(fc.get("id") or ""),
+                        id=call_id,
                         name=str(fc.get("name", "")),
                         arguments=_safe_parse_json_dict(fc.get("args", {})),
                         metadata=metadata,
@@ -970,16 +1030,18 @@ class GeminiProvider:
                 err_body = exc.read().decode("utf-8", errors="replace")[:500]
             except Exception:
                 err_body = ""
-            raise LLMProviderError(f"Gemini API returned {exc.code}: {err_body}") from exc
+            raise LLMProviderError(
+                self._redact(f"Gemini API returned {exc.code}: {err_body}")
+            ) from exc
         except json.JSONDecodeError as exc:
-            raise LLMProviderError(f"Gemini API returned invalid JSON: {exc}") from exc
+            raise LLMProviderError(self._redact(f"Gemini API returned invalid JSON: {exc}")) from exc
         except (
             urllib.error.URLError,
             TimeoutError,
             OSError,
             http.client.HTTPException,
         ) as exc:
-            raise LLMProviderError(f"Gemini API request failed: {exc}") from exc
+            raise LLMProviderError(self._redact(f"Gemini API request failed: {exc}")) from exc
 
         return self._parse_response(data)
 
@@ -1033,10 +1095,17 @@ class GeminiProvider:
         try:
             resp = urllib.request.urlopen(req, timeout=self.timeout)  # noqa: S310
         except urllib.error.HTTPError as exc:
-            err_body = exc.read().decode("utf-8", errors="replace")[:500]
-            raise LLMProviderError(f"Gemini streaming API returned {exc.code}: {err_body}") from exc
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            raise LLMProviderError(f"Gemini streaming API request failed: {exc}") from exc
+            try:
+                err_body = exc.read().decode("utf-8", errors="replace")[:500]
+            except Exception:
+                err_body = ""
+            raise LLMProviderError(
+                self._redact(f"Gemini streaming API returned {exc.code}: {err_body}")
+            ) from exc
+        except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
+            raise LLMProviderError(
+                self._redact(f"Gemini streaming API request failed: {exc}")
+            ) from exc
 
         pending_calls: list[dict[str, t.Any]] = []
         saw_finish = False
@@ -1085,9 +1154,12 @@ class GeminiProvider:
                             signature = part.get("thoughtSignature")
                             if isinstance(signature, str) and signature:
                                 call_metadata["gemini_thought_signature"] = signature
+                            call_id = str(fc.get("id") or "")
+                            if not call_id:
+                                call_id = f"gemini_call_{uuid.uuid4().hex}"
                             pending_calls.append(
                                 {
-                                    "id": str(fc.get("id") or ""),
+                                    "id": call_id,
                                     "name": str(fc.get("name", "")),
                                     "arguments": _safe_parse_json_dict(fc.get("args", {})),
                                     "metadata": call_metadata,
@@ -1127,7 +1199,7 @@ class GeminiProvider:
                         )
 
         except (TimeoutError, OSError, http.client.HTTPException) as exc:
-            raise LLMProviderError(f"Gemini streaming read failed: {exc}") from exc
+            raise LLMProviderError(self._redact(f"Gemini streaming read failed: {exc}")) from exc
         finally:
             try:
                 resp.close()
