@@ -659,9 +659,7 @@ def _gemini_schema(
             if len(non_null) == 1 and isinstance(non_null[0], str):
                 out["type"] = non_null[0].upper()
             elif non_null:
-                out["anyOf"] = [
-                    {"type": v.upper()} if isinstance(v, str) else v for v in non_null
-                ]
+                out["anyOf"] = [{"type": v.upper()} if isinstance(v, str) else v for v in non_null]
         elif key in ("anyOf", "oneOf"):
             variants = (
                 [_gemini_schema(v, defs, _seen_refs) for v in value]
@@ -683,9 +681,7 @@ def _gemini_schema(
             else:
                 out["nullable"] = True
         elif key == "properties" and isinstance(value, dict):
-            out[key] = {
-                name: _gemini_schema(sub, defs, _seen_refs) for name, sub in value.items()
-            }
+            out[key] = {name: _gemini_schema(sub, defs, _seen_refs) for name, sub in value.items()}
         elif key == "items":
             out[key] = _gemini_schema(value, defs, _seen_refs)
         elif key == "allOf" and isinstance(value, list):
@@ -1034,7 +1030,9 @@ class GeminiProvider:
                 self._redact(f"Gemini API returned {exc.code}: {err_body}")
             ) from exc
         except json.JSONDecodeError as exc:
-            raise LLMProviderError(self._redact(f"Gemini API returned invalid JSON: {exc}")) from exc
+            raise LLMProviderError(
+                self._redact(f"Gemini API returned invalid JSON: {exc}")
+            ) from exc
         except (
             urllib.error.URLError,
             TimeoutError,

@@ -106,7 +106,9 @@ def test_stream_http_error_redacts_api_key(monkeypatch):
 
 
 def test_malformed_responses_raise_provider_error(monkeypatch):
-    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=None: FakeResponse({"candidates": []}))
+    monkeypatch.setattr(
+        urllib.request, "urlopen", lambda req, timeout=None: FakeResponse({"candidates": []})
+    )
     with pytest.raises(LLMProviderError):
         _provider().complete([Message(role="user", content="hi")])
 
@@ -199,14 +201,22 @@ def test_function_call_ids_synthetic_when_absent(monkeypatch):
 
     # Synthetic IDs are not sent back to Gemini as functionCall ids.
     contents, _ = _provider()._gemini_contents(
-        [Message(role="assistant", content="", tool_calls=[ToolCall(id=ids[0], name="one", arguments={})])]
+        [
+            Message(
+                role="assistant",
+                content="",
+                tool_calls=[ToolCall(id=ids[0], name="one", arguments={})],
+            )
+        ]
     )
     assert "id" not in contents[0]["parts"][0]["functionCall"]
 
 
 def test_stream_synthetic_ids_and_missing_finish_reason(monkeypatch):
     lines = [
-        json.dumps({"candidates": [{"content": {"parts": [{"functionCall": {"name": "fn", "args": {}}}]}}]}),
+        json.dumps(
+            {"candidates": [{"content": {"parts": [{"functionCall": {"name": "fn", "args": {}}}]}}]}
+        ),
         json.dumps({"usageMetadata": {"promptTokenCount": 3, "candidatesTokenCount": 2}}),
     ]
     payload = ("\n".join(lines) + "\n").encode()
@@ -221,11 +231,7 @@ def test_stream_closes_response_when_generator_closed(monkeypatch):
 
     def fake_urlopen(req, timeout=None):
         line = json.dumps(
-            {
-                "candidates": [
-                    {"content": {"parts": [{"text": "first"}]}, "finishReason": "STOP"}
-                ]
-            }
+            {"candidates": [{"content": {"parts": [{"text": "first"}]}, "finishReason": "STOP"}]}
         )
         resp = FakeResponse((line + "\n").encode())
         responses.append(resp)
