@@ -31,8 +31,11 @@ class TracingMiddleware(Middleware):
             trace_id = uuid.uuid4().hex
         if state is not None:
             state.trace_id = trace_id
-        result = await call_next()
-        target = result if isinstance(result, Response) else response
-        if isinstance(target, Response):
-            target.set(self.header, trace_id)
+        result = None
+        try:
+            result = await call_next()
+        finally:
+            target = result if isinstance(result, Response) else response
+            if isinstance(target, Response):
+                target.set(self.header, trace_id)
         return result
