@@ -11,16 +11,25 @@ import typing as t
 from pathlib import Path
 from typing import Any
 
-from .agent import Message
+from ..exceptions import ConfigurationError
+from .agent import MemoryConflictError, Message
 
 
 class SQLiteMemoryStore:
     """Persistent MemoryStore backed by stdlib sqlite3.
 
     Preserves Message fields and session separation. Supports retention
-    (max_messages) and safe concurrent access via a lock + WAL mode.
-    Sessions are evicted by creation time when ``max_sessions`` is exceeded,
-    mirroring :class:`InMemoryStore`.
+    (max_messages) and safe concurrent access via a lock, WAL mode and
+    ``BEGIN IMMEDIATE`` write transactions. Sessions are evicted by creation
+    time when ``max_sessions`` is exceeded, mirroring :class:`InMemoryStore`.
+
+    Optimistic concurrency: ``generation()`` returns a durable revision that
+    never repeats, even after ``clear()`` or eviction. Pass it back as
+    ``expected_generation`` to ``save()``; a stale value raises
+    :class:`MemoryConflictError` instead of overwriting newer history.
+
+    Database files are created and kept with owner-only (``0600``) permissions.
+    ``:memory:`` databases do not persist across reopen.
     """
 
     def __init__(
@@ -29,16 +38,23 @@ class SQLiteMemoryStore:
         *,
         max_messages: int = 100,
         max_sessions: int = 10_000,
+        busy_timeout_ms: int = 5_000,
     ) -> None:
         self._path = str(path)
         if max_messages < 0:
-            raise ValueError("max_messages must be >= 0")
+            raise ConfigurationError("max_messages must be >= 0.")
         if max_sessions < 0:
-            raise ValueError("max_sessions must be >= 0")
+            raise ConfigurationError("max_sessions must be >= 0.")
+        if busy_timeout_ms < 0:
+            raise ConfigurationError("busy_timeout_ms must be >= 0.")
         self.max_messages = max_messages
         self.max_sessions = max_sessions
+        self.busy_timeout_ms = busy_timeout_ms
         self._lock = threading.Lock()
+        self._closed = False
+        self._create_private_file()
         self._conn = sqlite3.connect(self._path, check_same_thread=False)
+        self._conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute(
             "CREATE TABLE IF NOT EXISTS messages ("
@@ -55,9 +71,19 @@ class SQLiteMemoryStore:
             "generation INTEGER NOT NULL DEFAULT 0"
             ")"
         )
+        # Durability table: revisions survive clear() and eviction so a
+        # recreated session never reuses an old generation number.
+        self._conn.execute(
+            "CREATE TABLE IF NOT EXISTS revisions ("
+            "session_id TEXT PRIMARY KEY,"
+            "generation INTEGER NOT NULL"
+            ")"
+        )
         # Migrate older databases lacking the generation column.
         try:
-            self._conn.execute("ALTER TABLE sessions ADD COLUMN generation INTEGER NOT NULL DEFAULT 0")
+            self._conn.execute(
+                "ALTER TABLE sessions ADD COLUMN generation INTEGER NOT NULL DEFAULT 0"
+            )
         except sqlite3.OperationalError:
             pass
         # Migrate any sessions that pre-date the sessions table.
@@ -66,18 +92,47 @@ class SQLiteMemoryStore:
             "SELECT DISTINCT session_id, ? FROM messages",
             (time.time(),),
         )
+        self._conn.execute(
+            "INSERT OR IGNORE INTO revisions (session_id, generation) "
+            "SELECT session_id, generation FROM sessions"
+        )
         self._conn.commit()
+        self._restrict_permissions()
         # Enforce configured caps against pre-existing stored histories.
         self._enforce_caps()
-        # Restrict database file permissions on multi-user hosts.
-        if self._path not in (":memory:",) and not self._path.startswith("file:"):
-            for suffix in ("", "-wal", "-shm", "-journal"):
-                p = self._path + suffix
-                if os.path.exists(p):
-                    try:
-                        os.chmod(p, 0o600)
-                    except OSError:
-                        pass
+
+    # ------------------------------------------------------------------ helpers
+
+    def _create_private_file(self) -> None:
+        """Pre-create a file database with owner-only permissions.
+
+        Pre-creation closes the window where SQLite would create the file
+        using the process umask (commonly ``0644``).
+        """
+        if not self._path or self._path == ":memory:":
+            return
+        try:
+            fd = os.open(self._path, os.O_CREAT | os.O_RDWR, 0o600)
+        except OSError:
+            return
+        else:
+            os.close(fd)
+        try:
+            os.chmod(self._path, 0o600)
+        except OSError:
+            pass
+
+    def _restrict_permissions(self) -> None:
+        """Keep the database and its sidecar files owner-only."""
+        if not self._path or self._path == ":memory:":
+            return
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            p = self._path + suffix
+            if os.path.exists(p):
+                try:
+                    os.chmod(p, 0o600)
+                except OSError:
+                    pass
 
     def _serialize(self, msg: Message) -> str:
         d: dict[str, Any] = {
@@ -86,11 +141,12 @@ class SQLiteMemoryStore:
         }
         if getattr(msg, "tool_calls", None):
             d["tool_calls"] = [
-                {"id": tc.id, "name": tc.name, "arguments": tc.arguments} for tc in msg.tool_calls
+                {"id": tc.id, "name": tc.name, "arguments": tc.arguments}
+                for tc in msg.tool_calls
             ]
-        if getattr(msg, "tool_call_id", None):
+        if getattr(msg, "tool_call_id", None) is not None:
             d["tool_call_id"] = msg.tool_call_id
-        if getattr(msg, "name", None):
+        if getattr(msg, "name", None) is not None:
             d["name"] = msg.name
         if getattr(msg, "metadata", None):
             d["metadata"] = msg.metadata
@@ -116,54 +172,62 @@ class SQLiteMemoryStore:
         )
 
     def _trim_messages(self, messages: list[Message]) -> list[Message]:
-        """Trim at complete tool-interaction boundaries."""
+        """Trim to at most ``max_messages`` without keeping orphan tool results.
+
+        Tool results whose tool call was trimmed away are dropped. A trailing
+        assistant tool-call message is kept even if it is the only retained
+        message, because its results have not arrived yet and silently
+        discarding the pending call would erase the turn.
+        """
         if self.max_messages <= 0:
             return list(messages)
         if len(messages) <= self.max_messages:
             return list(messages)
-        # Walk back from the slice boundary to avoid splitting tool exchanges.
-        start = len(messages) - self.max_messages
-        # If the first retained message is a tool result, walk back to include
-        # its preceding assistant tool-call message.
-        while start > 0 and messages[start].role == "tool":
-            start -= 1
-        # If the last dropped message is an assistant tool-call, we may have
-        # dropped its results; instead, include from the tool-call boundary.
-        # Ensure we don't start mid-tool-call: if messages[start] is a tool
-        # result whose assistant call was dropped, back up further.
-        # Simplest safe approach: if start lands inside a tool exchange, back up
-        # to the start of that exchange.
-        if start > 0:
-            # Check if messages[start-1] is an assistant with tool_calls
-            # and messages[start] is a tool result — means we split; back up.
-            pass
-        trimmed = messages[start:]
-        # Remove leading orphaned tool results just in case.
+        trimmed = list(messages[-self.max_messages :])
         while trimmed and trimmed[0].role == "tool":
             trimmed.pop(0)
-        # Drop a trailing assistant tool-call whose results were trimmed.
-        while trimmed and trimmed[-1].role == "assistant" and getattr(trimmed[-1], "tool_calls", None):
-            trimmed.pop()
         return trimmed
+
+    def _read_rows_locked(self, session_id: str) -> list[Message]:
+        rows = self._conn.execute(
+            "SELECT data FROM messages WHERE session_id = ? ORDER BY idx",
+            (session_id,),
+        ).fetchall()
+        return [self._deserialize(r[0]) for r in rows]
+
+    def _current_generation_locked(self, session_id: str) -> int:
+        row = self._conn.execute(
+            "SELECT generation FROM revisions WHERE session_id = ?", (session_id,)
+        ).fetchone()
+        if row is None:
+            row = self._conn.execute(
+                "SELECT generation FROM sessions WHERE session_id = ?", (session_id,)
+            ).fetchone()
+        return int(row[0]) if row is not None else 0
+
+    # ------------------------------------------------------------------ public API
 
     def load(self, session_id: str) -> list[Message]:
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT data FROM messages WHERE session_id = ? ORDER BY idx",
-                (session_id,),
-            ).fetchall()
-        msgs = [self._deserialize(r[0]) for r in rows]
+            msgs = self._read_rows_locked(session_id)
         # Enforce max_messages on load.
         if self.max_messages > 0 and len(msgs) > self.max_messages:
             msgs = self._trim_messages(msgs)
         return msgs
 
-    def generation(self, session_id: str) -> int:
+    def load_with_generation(self, session_id: str) -> tuple[list[Message], int]:
+        """Load history together with the generation to pass to ``save()``."""
         with self._lock:
-            row = self._conn.execute(
-                "SELECT generation FROM sessions WHERE session_id = ?", (session_id,)
-            ).fetchone()
-        return int(row[0]) if row is not None else 0
+            msgs = self._read_rows_locked(session_id)
+            generation = self._current_generation_locked(session_id)
+        if self.max_messages > 0 and len(msgs) > self.max_messages:
+            msgs = self._trim_messages(msgs)
+        return msgs, generation
+
+    def generation(self, session_id: str) -> int:
+        """Return the durable revision for a session (``0`` if never saved)."""
+        with self._lock:
+            return self._current_generation_locked(session_id)
 
     def save(
         self,
@@ -172,28 +236,37 @@ class SQLiteMemoryStore:
         *,
         expected_generation: int | None = None,
     ) -> None:
+        """Replace a session's history.
+
+        An empty sequence on a new session is a no-op that does not trigger
+        eviction. An empty sequence on an existing session replaces its
+        history with an empty one. When ``expected_generation`` does not
+        match the stored generation, :class:`MemoryConflictError` is raised
+        and the stored history is left unchanged.
+        """
         msgs = list(messages)
-        if not msgs:
-            return
         trimmed = self._trim_messages(msgs)
 
         with self._lock:
             try:
-                self._conn.execute("BEGIN")
+                # Reserve the write lock before reading so two store instances
+                # cannot fail upgrading a stale read snapshot.
+                self._conn.execute("BEGIN IMMEDIATE")
                 exists = (
                     self._conn.execute(
                         "SELECT 1 FROM sessions WHERE session_id = ?", (session_id,)
                     ).fetchone()
                     is not None
                 )
-                current_gen = 0
-                if exists:
-                    row = self._conn.execute(
-                        "SELECT generation FROM sessions WHERE session_id = ?", (session_id,)
-                    ).fetchone()
-                    if row is not None:
-                        current_gen = int(row[0])
+                current_gen = self._current_generation_locked(session_id)
                 if expected_generation is not None and expected_generation != current_gen:
+                    self._conn.rollback()
+                    raise MemoryConflictError(
+                        f"Session {session_id!r} changed concurrently: expected generation "
+                        f"{expected_generation}, found {current_gen}."
+                    )
+                if not msgs and not exists:
+                    # A brand-new empty snapshot is a no-op and must not evict.
                     self._conn.rollback()
                     return
                 new_gen = current_gen + 1
@@ -207,8 +280,12 @@ class SQLiteMemoryStore:
                         ).fetchone()
                         if row is not None:
                             oldest = row[0]
-                            self._conn.execute("DELETE FROM messages WHERE session_id = ?", (oldest,))
-                            self._conn.execute("DELETE FROM sessions WHERE session_id = ?", (oldest,))
+                            self._conn.execute(
+                                "DELETE FROM messages WHERE session_id = ?", (oldest,)
+                            )
+                            self._conn.execute(
+                                "DELETE FROM sessions WHERE session_id = ?", (oldest,)
+                            )
 
                 if not exists:
                     self._conn.execute(
@@ -220,8 +297,12 @@ class SQLiteMemoryStore:
                         "UPDATE sessions SET generation = ? WHERE session_id = ?",
                         (new_gen, session_id),
                     )
+                self._conn.execute(
+                    "INSERT INTO revisions (session_id, generation) VALUES (?, ?) "
+                    "ON CONFLICT(session_id) DO UPDATE SET generation = excluded.generation",
+                    (session_id, new_gen),
+                )
 
-                # Clear existing
                 self._conn.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
                 for idx, msg in enumerate(trimmed):
                     self._conn.execute(
@@ -229,40 +310,56 @@ class SQLiteMemoryStore:
                         (session_id, idx, self._serialize(msg)),
                     )
                 self._conn.commit()
-                if self._path not in (":memory:",) and not self._path.startswith("file:"):
-                    for suffix in ("", "-wal", "-shm", "-journal"):
-                        p = self._path + suffix
-                        if os.path.exists(p):
-                            try:
-                                os.chmod(p, 0o600)
-                            except OSError:
-                                pass
+            except MemoryConflictError:
+                raise
             except Exception:
                 self._conn.rollback()
                 raise
+            self._restrict_permissions()
+
+    def clear(self, session_id: str) -> None:
+        with self._lock:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                self._conn.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
+                self._conn.execute("DELETE FROM sessions WHERE session_id = ?", (session_id,))
+                # Keep the revision row so a recreated session cannot reuse an
+                # old generation number.
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+            self._restrict_permissions()
+
+    def close(self) -> None:
+        with self._lock:
+            if not self._closed:
+                self._conn.close()
+                self._closed = True
 
     def _enforce_caps(self) -> None:
         """Enforce configured caps against existing stored histories."""
         with self._lock:
             try:
-                self._conn.execute("BEGIN")
+                self._conn.execute("BEGIN IMMEDIATE")
                 # Trim messages in sessions exceeding max_messages.
                 if self.max_messages > 0:
-                    session_ids = [r[0] for r in self._conn.execute("SELECT session_id FROM sessions").fetchall()]
+                    session_ids = [
+                        r[0] for r in self._conn.execute("SELECT session_id FROM sessions").fetchall()
+                    ]
                     for sid in session_ids:
-                        rows = self._conn.execute(
-                            "SELECT data FROM messages WHERE session_id = ? ORDER BY idx", (sid,)
-                        ).fetchall()
-                        msgs = [self._deserialize(r[0]) for r in rows]
+                        msgs = self._read_rows_locked(sid)
                         if len(msgs) > self.max_messages:
                             trimmed = self._trim_messages(msgs)
-                            self._conn.execute("DELETE FROM messages WHERE session_id = ?", (sid,))
+                            self._conn.execute(
+                                "DELETE FROM messages WHERE session_id = ?", (sid,)
+                            )
                             for idx, msg in enumerate(trimmed):
                                 self._conn.execute(
                                     "INSERT INTO messages (session_id, idx, data) VALUES (?, ?, ?)",
                                     (sid, idx, self._serialize(msg)),
                                 )
-                # Evict sessions exceeding max_sessions.
+                # Evict sessions exceeding max_sessions. Revisions are kept.
                 if self.max_sessions > 0:
                     count = self._conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]
                     while count > self.max_sessions:
@@ -279,13 +376,4 @@ class SQLiteMemoryStore:
             except Exception:
                 self._conn.rollback()
                 raise
-
-    def clear(self, session_id: str) -> None:
-        with self._lock:
-            self._conn.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
-            self._conn.execute("DELETE FROM sessions WHERE session_id = ?", (session_id,))
-            self._conn.commit()
-
-    def close(self) -> None:
-        with self._lock:
-            self._conn.close()
+            self._restrict_permissions()

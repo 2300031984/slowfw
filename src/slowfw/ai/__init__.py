@@ -2,7 +2,15 @@
 
 from __future__ import annotations
 
-from .agent import Agent, AgentEvent, AgentRunResult, AgentStep, InMemoryStore, MemoryStore
+from .agent import (
+    Agent,
+    AgentEvent,
+    AgentRunResult,
+    AgentStep,
+    InMemoryStore,
+    MemoryConflictError,
+    MemoryStore,
+)
 from .providers import (
     LLMChunk,
     LLMProvider,
@@ -38,6 +46,7 @@ __all__ = [
     "LLMProvider",
     "LLMProviderError",
     "LLMResponse",
+    "MemoryConflictError",
     "MemoryStore",
     "Message",
     "MockLLMProvider",

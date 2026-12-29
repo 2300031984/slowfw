@@ -2,94 +2,410 @@
 
 from __future__ import annotations
 
-import tempfile
-from pathlib import Path
+import os
+import sqlite3
+import stat
+import threading
 
-from slowfw.ai import Message, SQLiteMemoryStore, ToolCall
+import pytest
+
+from slowfw.ai import (
+    Agent,
+    MemoryConflictError,
+    Message,
+    MockLLMProvider,
+    SQLiteMemoryStore,
+    ToolCall,
+)
+from slowfw.exceptions import ConfigurationError
 
 
-def test_trim_preserves_tool_exchange():
-    with tempfile.TemporaryDirectory() as tmpdir:
-        store = SQLiteMemoryStore(Path(tmpdir) / "test.db", max_messages=3)
+def test_trim_preserves_tool_exchange(tmp_path):
+    store = SQLiteMemoryStore(tmp_path / "test.db", max_messages=3)
+    try:
         msgs = [
             Message(role="user", content="hi"),
-            Message(role="assistant", content="", tool_calls=[ToolCall(id="t1", name="fn", arguments={})]),
+            Message(
+                role="assistant",
+                content="",
+                tool_calls=[ToolCall(id="t1", name="fn", arguments={})],
+            ),
             Message(role="tool", content="result", tool_call_id="t1", name="fn"),
             Message(role="assistant", content="done"),
         ]
         store.save("s1", msgs)
         loaded = store.load("s1")
-        # Should not start with a tool result (orphaned)
+        assert len(loaded) <= 3
         assert loaded[0].role != "tool"
-        # Should preserve tool call + result pairing
         roles = [m.role for m in loaded]
-        assert "assistant" in roles
+        assert roles == ["assistant", "tool", "assistant"]
+    finally:
+        store.close()
 
 
-def test_metadata_preserved():
-    with tempfile.TemporaryDirectory() as tmpdir:
-        store = SQLiteMemoryStore(Path(tmpdir) / "test.db")
+def test_trim_cap_respected_for_oversized_exchange(tmp_path):
+    store = SQLiteMemoryStore(tmp_path / "test.db", max_messages=2)
+    try:
+        msgs = [
+            Message(
+                role="assistant",
+                content="",
+                tool_calls=[ToolCall(id="t1", name="fn", arguments={})],
+            )
+        ] + [
+            Message(role="tool", content=f"r{i}", tool_call_id="t1", name="fn")
+            for i in range(6)
+        ]
+        store.save("s1", msgs)
+        loaded = store.load("s1")
+        assert len(loaded) <= 2
+        assert all(m.role != "tool" or loaded[0].role != "tool" for m in loaded)
+    finally:
+        store.close()
+
+
+def test_trim_keeps_pending_tool_call(tmp_path):
+    store = SQLiteMemoryStore(tmp_path / "test.db", max_messages=1)
+    try:
+        msgs = [
+            Message(role="user", content="q2"),
+            Message(
+                role="assistant",
+                content="",
+                tool_calls=[ToolCall(id="t1", name="fn", arguments={})],
+            ),
+        ]
+        store.save("s1", msgs)
+        loaded = store.load("s1")
+        assert len(loaded) == 1
+        assert loaded[0].role == "assistant"
+        assert loaded[0].tool_calls[0].id == "t1"
+    finally:
+        store.close()
+
+
+def test_metadata_preserved(tmp_path):
+    store = SQLiteMemoryStore(tmp_path / "test.db")
+    try:
         msg = Message(role="user", content="hi", metadata={"key": "value"})
         store.save("s1", [msg])
         loaded = store.load("s1")
         assert loaded[0].metadata == {"key": "value"}
+    finally:
+        store.close()
 
 
-def test_tool_call_id_preserved():
-    with tempfile.TemporaryDirectory() as tmpdir:
-        store = SQLiteMemoryStore(Path(tmpdir) / "test.db")
-        msg = Message(role="assistant", content="", tool_calls=[ToolCall(id="tc1", name="fn", arguments={"a": 1})])
+def test_empty_optional_strings_preserved(tmp_path):
+    store = SQLiteMemoryStore(tmp_path / "test.db")
+    try:
+        msg = Message(role="tool", content="out", tool_call_id="", name="")
+        store.save("s1", [msg])
+        loaded = store.load("s1")
+        assert loaded[0].tool_call_id == ""
+        assert loaded[0].name == ""
+    finally:
+        store.close()
+
+
+def test_tool_call_fields_preserved(tmp_path):
+    store = SQLiteMemoryStore(tmp_path / "test.db")
+    try:
+        msg = Message(
+            role="assistant",
+            content="",
+            tool_calls=[ToolCall(id="tc1", name="fn", arguments={"a": 1})],
+        )
         store.save("s1", [msg])
         loaded = store.load("s1")
         assert loaded[0].tool_calls[0].id == "tc1"
         assert loaded[0].tool_calls[0].name == "fn"
         assert loaded[0].tool_calls[0].arguments == {"a": 1}
+    finally:
+        store.close()
 
 
-def test_empty_save_does_not_evict():
-    with tempfile.TemporaryDirectory() as tmpdir:
-        store = SQLiteMemoryStore(Path(tmpdir) / "test.db", max_sessions=1)
+def test_empty_save_on_new_session_does_not_evict(tmp_path):
+    store = SQLiteMemoryStore(tmp_path / "test.db", max_sessions=1)
+    try:
         store.save("s1", [Message(role="user", content="hello")])
-        # Empty save should not evict s1
         store.save("s2", [])
         loaded = store.load("s1")
         assert len(loaded) == 1
         assert loaded[0].content == "hello"
+    finally:
+        store.close()
 
 
-def test_zero_session_cap_no_crash():
-    with tempfile.TemporaryDirectory() as tmpdir:
-        store = SQLiteMemoryStore(Path(tmpdir) / "test.db", max_sessions=0)
-        # Should not raise
+def test_empty_save_replaces_existing_history(tmp_path):
+    store = SQLiteMemoryStore(tmp_path / "test.db")
+    try:
+        store.save("s1", [Message(role="user", content="hello")])
+        assert store.generation("s1") == 1
+        store.save("s1", [])
+        assert store.load("s1") == []
+        assert store.generation("s1") == 2
+    finally:
+        store.close()
+
+
+def test_zero_session_cap_no_crash(tmp_path):
+    store = SQLiteMemoryStore(tmp_path / "test.db", max_sessions=0)
+    try:
         store.save("s1", [Message(role="user", content="hi")])
         loaded = store.load("s1")
         assert len(loaded) == 1
+    finally:
+        store.close()
 
 
-def test_caps_enforced_on_load():
-    with tempfile.TemporaryDirectory() as tmpdir:
-        path = Path(tmpdir) / "test.db"
-        # Create with high limits
-        store1 = SQLiteMemoryStore(path, max_messages=100, max_sessions=100)
+def test_caps_enforced_on_reopen(tmp_path):
+    path = tmp_path / "test.db"
+    store1 = SQLiteMemoryStore(path, max_messages=100, max_sessions=100)
+    try:
         for i in range(5):
-            store1.save(f"s{i}", [Message(role="user", content=f"msg{i}")])
+            store1.save(
+                f"s{i}",
+                [
+                    Message(role="user", content="q1"),
+                    Message(role="assistant", content="a1"),
+                    Message(role="user", content="q2"),
+                ],
+            )
+    finally:
         store1.close()
-        # Reopen with low limits
-        store2 = SQLiteMemoryStore(path, max_messages=2, max_sessions=2)
-        # Should have evicted down to 2 sessions
-        assert store2.load("s0") == [] or True  # may have been evicted
+
+    store2 = SQLiteMemoryStore(path, max_messages=2, max_sessions=2)
+    try:
+        remaining = [sid for sid in ("s0", "s1", "s2", "s3", "s4") if store2.load(sid)]
+        assert remaining == ["s3", "s4"]
+        for sid in remaining:
+            assert len(store2.load(sid)) == 2
+    finally:
         store2.close()
 
 
-def test_clear():
-    with tempfile.TemporaryDirectory() as tmpdir:
-        store = SQLiteMemoryStore(Path(tmpdir) / "test.db")
+def test_invalid_limits_raise_configuration_error():
+    with pytest.raises(ConfigurationError):
+        SQLiteMemoryStore(max_messages=-1)
+    with pytest.raises(ConfigurationError):
+        SQLiteMemoryStore(max_sessions=-1)
+    with pytest.raises(ConfigurationError):
+        SQLiteMemoryStore(busy_timeout_ms=-1)
+
+
+def test_file_permissions_are_private(tmp_path):
+    old_umask = os.umask(0o022)
+    path = tmp_path / "private.db"
+    literal_uri = tmp_path / "file:chat.db"
+    try:
+        store = SQLiteMemoryStore(path)
+        try:
+            store.save("s1", [Message(role="user", content="secret")])
+        finally:
+            store.close()
+        assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+
+        store2 = SQLiteMemoryStore(literal_uri)
+        try:
+            store2.save("s1", [Message(role="user", content="secret")])
+        finally:
+            store2.close()
+        assert stat.S_IMODE(os.stat(literal_uri).st_mode) == 0o600
+    finally:
+        os.umask(old_umask)
+
+
+def test_close_is_idempotent(tmp_path):
+    store = SQLiteMemoryStore(tmp_path / "test.db")
+    store.save("s1", [Message(role="user", content="hi")])
+    store.close()
+    store.close()
+
+
+def test_clear(tmp_path):
+    store = SQLiteMemoryStore(tmp_path / "test.db")
+    try:
         store.save("s1", [Message(role="user", content="hi")])
         store.clear("s1")
-        loaded = store.load("s1")
-        assert loaded == []
+        assert store.load("s1") == []
+    finally:
+        store.close()
+
+
+def test_stale_generation_raises_conflict(tmp_path):
+    path = tmp_path / "test.db"
+    store_a = SQLiteMemoryStore(path)
+    store_b = SQLiteMemoryStore(path)
+    try:
+        store_a.save("s1", [Message(role="user", content="turn1")])
+        _, gen_b = store_b.load_with_generation("s1")
+        assert gen_b == 1
+
+        store_a.save(
+            "s1",
+            [
+                Message(role="user", content="turn1"),
+                Message(role="assistant", content="reply1"),
+                Message(role="user", content="turn2"),
+            ],
+        )
+        with pytest.raises(MemoryConflictError):
+            store_b.save(
+                "s1",
+                [Message(role="user", content="from b")],
+                expected_generation=gen_b,
+            )
+        # The winning history is intact.
+        loaded = store_a.load("s1")
+        assert [m.content for m in loaded] == ["turn1", "reply1", "turn2"]
+    finally:
+        store_a.close()
+        store_b.close()
+
+
+def test_generation_not_reused_after_clear(tmp_path):
+    store = SQLiteMemoryStore(tmp_path / "test.db")
+    try:
+        store.save("s1", [Message(role="user", content="v1")])
+        store.clear("s1")
+        store.save("s1", [Message(role="user", content="v2")])
+        assert store.generation("s1") == 2
+        with pytest.raises(MemoryConflictError):
+            store.save(
+                "s1",
+                [Message(role="user", content="stale")],
+                expected_generation=1,
+            )
+        assert store.load("s1")[0].content == "v2"
+    finally:
+        store.close()
+
+
+def test_generation_not_reused_after_eviction(tmp_path):
+    store = SQLiteMemoryStore(tmp_path / "test.db", max_sessions=1)
+    try:
+        store.save("s1", [Message(role="user", content="v1")])
+        store.save("s2", [Message(role="user", content="other")])
+        store.save("s1", [Message(role="user", content="v2")])
+        assert store.generation("s1") >= 2
+        with pytest.raises(MemoryConflictError):
+            store.save(
+                "s1",
+                [Message(role="user", content="stale")],
+                expected_generation=1,
+            )
+    finally:
+        store.close()
+
+
+def test_concurrent_writes_to_different_sessions(tmp_path):
+    path = tmp_path / "test.db"
+    stores = [SQLiteMemoryStore(path), SQLiteMemoryStore(path)]
+    barrier = threading.Barrier(2)
+    errors: list[BaseException] = []
+
+    def writer(idx: int) -> None:
+        store = stores[idx]
+        session = f"s{idx}"
+        try:
+            barrier.wait(timeout=5)
+            for i in range(10):
+                _, gen = store.load_with_generation(session)
+                store.save(
+                    session,
+                    [Message(role="user", content=f"{idx}-{i}")],
+                    expected_generation=gen,
+                )
+        except BaseException as exc:  # pragma: no cover - failure path
+            errors.append(exc)
+
+    try:
+        threads = [threading.Thread(target=writer, args=(i,)) for i in range(2)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join(timeout=30)
+        assert errors == []
+        assert stores[0].load("s0")[0].content == "0-9"
+        assert stores[0].load("s1")[0].content == "1-9"
+    finally:
+        for store in stores:
+            store.close()
+
+
+def test_clear_failure_rolls_back(tmp_path):
+    path = tmp_path / "test.db"
+    store = SQLiteMemoryStore(path)
+    blocker = SQLiteMemoryStore(path)
+    try:
+        store.save("s1", [Message(role="user", content="keep")])
+        store._conn.execute("PRAGMA busy_timeout=10")
+        blocker._conn.execute("BEGIN EXCLUSIVE")
+        with pytest.raises(sqlite3.OperationalError):
+            store.clear("s1")
+        blocker._conn.rollback()
+        # The connection must not be left inside a transaction.
+        store.save("s2", [Message(role="user", content="after")])
+        assert store.load("s1")[0].content == "keep"
+        assert store.load("s2")[0].content == "after"
+    finally:
+        store.close()
+        blocker.close()
+
+
+def test_agent_detects_concurrent_turn_conflict(tmp_path):
+    path = tmp_path / "test.db"
+    memory = SQLiteMemoryStore(path)
+
+    class RacingProvider(MockLLMProvider):
+        def complete(self, messages, **kwargs):
+            other = SQLiteMemoryStore(path)
+            try:
+                _, gen = other.load_with_generation("s1")
+                other.save(
+                    "s1",
+                    [
+                        Message(role="user", content="hello"),
+                        Message(role="assistant", content="from other turn"),
+                    ],
+                    expected_generation=gen,
+                )
+            finally:
+                other.close()
+            return super().complete(messages, **kwargs)
+
+    try:
+        memory.save("s1", [Message(role="user", content="earlier"), Message(role="assistant", content="ok")])
+        provider = RacingProvider(responses=["reply"])
+        agent = Agent(provider=provider, memory=memory)
+        with pytest.raises(MemoryConflictError):
+            agent.run_sync("hello", session_id="s1")
+        # The other writer's history is preserved, not overwritten.
+        assert memory.load("s1")[-1].content == "from other turn"
+    finally:
+        memory.close()
+
+
+def test_agent_uses_generations_across_turns(tmp_path):
+    memory = SQLiteMemoryStore(tmp_path / "test.db")
+    try:
+        provider = MockLLMProvider(responses=["first reply", "second reply"])
+        agent = Agent(provider=provider, memory=memory)
+        first = agent.run_sync("first question", session_id="s1")
+        assert first.status == "completed"
+        assert memory.generation("s1") == 1
+        second = agent.run_sync("second question", session_id="s1")
+        assert second.status == "completed"
+        assert memory.generation("s1") == 2
+        contents = [m.content for m in memory.load("s1")]
+        assert contents == ["first question", "first reply", "second question", "second reply"]
+    finally:
+        memory.close()
 
 
 def test_top_level_import():
+    from slowfw import MemoryConflictError as MCE
     from slowfw import SQLiteMemoryStore as SMS
+
     assert SMS is SQLiteMemoryStore
+    assert MCE is MemoryConflictError

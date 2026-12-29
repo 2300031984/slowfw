@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 
 from ..concurrency import is_async_callable, maybe_await, run_coroutine_sync
 from ..di import Container
-from ..exceptions import ValidationError
+from ..exceptions import SlowAPIError, ValidationError
 from ..response import _default_json
 from ..sse import EventSourceResponse, SSEEvent
 from .providers import (
@@ -45,6 +45,7 @@ __all__ = [
     "AgentRunResult",
     "AgentStep",
     "InMemoryStore",
+    "MemoryConflictError",
     "MemoryStore",
 ]
 
@@ -56,6 +57,10 @@ class MemoryStore(t.Protocol):
     def load(self, session_id: str) -> list[Message]: ...
     def save(self, session_id: str, messages: t.Sequence[Message]) -> None: ...
     def clear(self, session_id: str) -> None: ...
+
+
+class MemoryConflictError(SlowAPIError):
+    """Raised when a conditional memory save detects a concurrent update."""
 
 
 class InMemoryStore:
@@ -257,11 +262,22 @@ class Agent:
             response_format=response_format,
         )
 
-    def _save_memory(self, session_id: str | None, messages: list[Message]) -> None:
+    def _save_memory(
+        self,
+        session_id: str | None,
+        messages: list[Message],
+        *,
+        expected_generation: int | None = None,
+    ) -> None:
         if session_id and self.memory is not None:
             # Do not persist the system prompt repeatedly across turns.
             non_system = [m for m in messages if m.role != "system"]
-            self.memory.save(session_id, non_system)
+            if expected_generation is not None:
+                self.memory.save(
+                    session_id, non_system, expected_generation=expected_generation
+                )
+            else:
+                self.memory.save(session_id, non_system)
 
     async def _execute_loop(
         self,
@@ -275,6 +291,12 @@ class Agent:
     ) -> AgentRunResult:
         run_id = uuid.uuid4().hex
         started = time.perf_counter()
+        loaded_generation: int | None = None
+        if history is None and session_id and self.memory is not None:
+            loader = getattr(self.memory, "load_with_generation", None)
+            if callable(loader):
+                loaded_history, loaded_generation = loader(session_id)
+                history = loaded_history
         messages = self._build_initial_messages(prompt, session_id=session_id, history=history)
         tool_schemas = self.registry.to_openai_schemas()
         response_format = self._response_format()
@@ -483,7 +505,9 @@ class Agent:
                     )
                     return result
 
-            self._save_memory(session_id, messages)
+            self._save_memory(
+                session_id, messages, expected_generation=loaded_generation
+            )
             duration_ms = round((time.perf_counter() - started) * 1000, 2)
             result = AgentRunResult(
                 run_id=run_id,
