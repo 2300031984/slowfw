@@ -11,7 +11,7 @@ from slowfw.middleware import RateLimitMiddleware, RedisRateLimitStore
 
 
 class _FakePipe:
-    def __init__(self, client: "_FakeRedis") -> None:
+    def __init__(self, client: _FakeRedis) -> None:
         self._client = client
 
     def zremrangebyscore(self, *args, **kwargs) -> None:
