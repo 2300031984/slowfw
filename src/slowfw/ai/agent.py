@@ -519,21 +519,34 @@ class Agent:
                     )
                     return result
 
-            # Persist off the event loop so a blocking SQLite store cannot
-            # stall other tasks or defeat timeout_seconds.
-            from ..concurrency import run_in_threadpool
+            # Persist. Legacy stores (e.g. InMemoryStore) must stay on the
+            # event-loop thread to preserve affinity with load(); only
+            # offload-safe stores (e.g. SQLiteMemoryStore) run in a worker so
+            # blocking SQLite I/O cannot stall other tasks.
+            if session_id and self.memory is not None:
+                try:
+                    if getattr(self.memory, "offload_safe", False):
+                        from ..concurrency import run_in_threadpool
 
-            try:
-                await run_in_threadpool(
-                    self._save_memory,
-                    session_id,
-                    messages,
-                    expected_generation=loaded_generation,
-                )
-            except MemoryConflictError as exc:
-                # Report and propagate the conflict so callers can observe it.
-                await _emit("error", {"run_id": run_id, "status": "error", "error": str(exc)})
-                raise
+                        await run_in_threadpool(
+                            self._save_memory,
+                            session_id,
+                            messages,
+                            expected_generation=loaded_generation,
+                        )
+                    else:
+                        self._save_memory(
+                            session_id,
+                            messages,
+                            expected_generation=loaded_generation,
+                        )
+                except MemoryConflictError as exc:
+                    # Report and propagate the conflict so callers can observe it.
+                    exc._slowfw_emitted = True
+                    await _emit(
+                        "error", {"run_id": run_id, "status": "error", "error": str(exc)}
+                    )
+                    raise
             duration_ms = round((time.perf_counter() - started) * 1000, 2)
             result = AgentRunResult(
                 run_id=run_id,
@@ -642,9 +655,10 @@ class Agent:
                     emit=emit,
                 )
             except Exception as exc:
-                await queue.put(
-                    AgentEvent(event="error", data={"error": f"{type(exc).__name__}: {exc}"})
-                )
+                if not getattr(exc, "_slowfw_emitted", False):
+                    await queue.put(
+                        AgentEvent(event="error", data={"error": f"{type(exc).__name__}: {exc}"})
+                    )
             finally:
                 await queue.put(None)
 

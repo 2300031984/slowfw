@@ -52,6 +52,8 @@ class SQLiteMemoryStore:
         self.busy_timeout_ms = busy_timeout_ms
         self._lock = threading.Lock()
         self._closed = False
+        # Safe to run blocking SQLite operations in a worker thread.
+        self.offload_safe = True
         self._create_private_file()
         self._conn = sqlite3.connect(self._path, check_same_thread=False)
         self._conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
@@ -112,7 +114,15 @@ class SQLiteMemoryStore:
         if not self._path or self._path == ":memory:":
             return
         try:
-            fd = os.open(self._path, os.O_CREAT | os.O_RDWR, 0o600)
+            fd = os.open(self._path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+        except FileExistsError:
+            # File already exists: adjust permissions without opening another
+            # descriptor, which could disturb SQLite's file locks.
+            try:
+                os.chmod(self._path, 0o600)
+            except OSError:
+                pass
+            return
         except OSError:
             return
         else:
@@ -219,7 +229,7 @@ class SQLiteMemoryStore:
         with self._lock:
             # Read history and generation from one snapshot so a concurrent
             # writer cannot change the generation between the two reads.
-            self._conn.execute("BEGIN IMMEDIATE")
+            self._conn.execute("BEGIN")
             try:
                 msgs = self._read_rows_locked(session_id)
                 generation = self._current_generation_locked(session_id)
@@ -281,18 +291,20 @@ class SQLiteMemoryStore:
                 # Enforce session cap for new sessions, evicting oldest by creation time.
                 if not exists and self.max_sessions > 0:
                     count = self._conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]
-                    if count >= self.max_sessions:
+                    while count >= self.max_sessions and count > 0:
                         row = self._conn.execute(
                             "SELECT session_id FROM sessions ORDER BY created_at ASC, rowid ASC LIMIT 1"
                         ).fetchone()
-                        if row is not None:
-                            oldest = row[0]
-                            self._conn.execute(
-                                "DELETE FROM messages WHERE session_id = ?", (oldest,)
-                            )
-                            self._conn.execute(
-                                "DELETE FROM sessions WHERE session_id = ?", (oldest,)
-                            )
+                        if row is None:
+                            break
+                        oldest = row[0]
+                        self._conn.execute(
+                            "DELETE FROM messages WHERE session_id = ?", (oldest,)
+                        )
+                        self._conn.execute(
+                            "DELETE FROM sessions WHERE session_id = ?", (oldest,)
+                        )
+                        count -= 1
 
                 if not exists:
                     self._conn.execute(
@@ -365,6 +377,18 @@ class SQLiteMemoryStore:
                         msgs = self._read_rows_locked(sid)
                         if len(msgs) > self.max_messages:
                             trimmed = self._trim_messages(msgs)
+                            if trimmed != msgs:
+                                current_gen = self._current_generation_locked(sid)
+                                new_gen = current_gen + 1
+                                self._conn.execute(
+                                    "UPDATE sessions SET generation = ? WHERE session_id = ?",
+                                    (new_gen, sid),
+                                )
+                                self._conn.execute(
+                                    "INSERT INTO revisions (session_id, generation) VALUES (?, ?) "
+                                    "ON CONFLICT(session_id) DO UPDATE SET generation = excluded.generation",
+                                    (sid, new_gen),
+                                )
                             self._conn.execute("DELETE FROM messages WHERE session_id = ?", (sid,))
                             for idx, msg in enumerate(trimmed):
                                 self._conn.execute(
