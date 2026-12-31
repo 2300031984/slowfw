@@ -224,13 +224,14 @@ class Agent:
         *,
         session_id: str | None,
         history: t.Sequence[Message] | None,
+        history_loaded: bool = False,
     ) -> list[Message]:
         messages: list[Message] = []
         if self.instructions:
             messages.append(Message(role="system", content=self.instructions))
         if history is not None:
             messages.extend(history)
-        elif session_id and self.memory is not None:
+        elif not history_loaded and session_id and self.memory is not None:
             messages.extend(self.memory.load(session_id))
         messages.append(Message(role="user", content=prompt))
         return messages
@@ -304,7 +305,14 @@ class Agent:
         if getattr(self.memory, "offload_safe", False):
             from ..concurrency import run_in_threadpool
 
-            await run_in_threadpool(self.memory.clear, session_id)
+            task = asyncio.create_task(run_in_threadpool(self.memory.clear, session_id))
+            try:
+                await task
+            except BaseException:
+                # Let the worker settle before propagating cancellation so a
+                # clear cannot delete history committed after the caller stops.
+                await task
+                raise
         else:
             self.memory.clear(session_id)
 
@@ -321,6 +329,7 @@ class Agent:
         run_id = uuid.uuid4().hex
         started = time.perf_counter()
         loaded_generation: int | None = None
+        history_loaded = False
         if history is None and session_id and self.memory is not None:
             loader = getattr(self.memory, "load_with_generation", None)
             offload_safe = getattr(self.memory, "offload_safe", False)
@@ -328,17 +337,22 @@ class Agent:
                 if offload_safe:
                     from ..concurrency import run_in_threadpool
 
-                    loaded_history, loaded_generation = await run_in_threadpool(
-                        loader, session_id
-                    )
+                    loaded_history, loaded_generation = await run_in_threadpool(loader, session_id)
                 else:
                     loaded_history, loaded_generation = loader(session_id)
                 history = loaded_history
+                history_loaded = True
             elif offload_safe:
                 from ..concurrency import run_in_threadpool
 
                 history = await run_in_threadpool(self.memory.load, session_id)
-        messages = self._build_initial_messages(prompt, session_id=session_id, history=history)
+                history_loaded = True
+        messages = self._build_initial_messages(
+            prompt,
+            session_id=session_id,
+            history=history,
+            history_loaded=history_loaded,
+        )
         tool_schemas = self.registry.to_openai_schemas()
         response_format = self._response_format()
         budget = TokenBudget(max_total_tokens=self.max_tokens)
@@ -568,11 +582,11 @@ class Agent:
                             expected_generation=loaded_generation,
                         )
                 except MemoryConflictError as exc:
-                    # Report and propagate the conflict so callers can observe it.
-                    exc._slowfw_emitted = True
-                    await _emit(
-                        "error", {"run_id": run_id, "status": "error", "error": str(exc)}
-                    )
+                    # Scope suppression to the stream that actually received
+                    # the error so an outer stream can still emit its own.
+                    if emit is not None:
+                        exc._slowfw_emit = emit
+                    await _emit("error", {"run_id": run_id, "status": "error", "error": str(exc)})
                     raise
             duration_ms = round((time.perf_counter() - started) * 1000, 2)
             result = AgentRunResult(
@@ -686,7 +700,7 @@ class Agent:
                     emit=emit,
                 )
             except Exception as exc:
-                if not getattr(exc, "_slowfw_emitted", False):
+                if getattr(exc, "_slowfw_emit", None) is not emit:
                     await queue.put(
                         AgentEvent(event="error", data={"error": f"{type(exc).__name__}: {exc}"})
                     )

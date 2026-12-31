@@ -57,7 +57,22 @@ class SQLiteMemoryStore:
         self._create_private_file()
         self._conn = sqlite3.connect(self._path, check_same_thread=False)
         self._conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
-        self._conn.execute("PRAGMA journal_mode=WAL")
+        # Switching a freshly created database to WAL can raise
+        # ``database is locked`` even with busy_timeout set, so retry it.
+        deadline = time.monotonic() + (busy_timeout_ms / 1000.0 if busy_timeout_ms > 0 else 0.0)
+        while True:
+            try:
+                self._conn.execute("PRAGMA journal_mode=WAL")
+                break
+            except sqlite3.OperationalError as exc:
+                message = str(exc).lower()
+                if "locked" not in message and "busy" not in message:
+                    self._conn.close()
+                    raise
+                if time.monotonic() >= deadline:
+                    self._conn.close()
+                    raise
+                time.sleep(0.01)
         self._conn.execute(
             "CREATE TABLE IF NOT EXISTS messages ("
             "session_id TEXT NOT NULL,"
@@ -298,12 +313,8 @@ class SQLiteMemoryStore:
                         if row is None:
                             break
                         oldest = row[0]
-                        self._conn.execute(
-                            "DELETE FROM messages WHERE session_id = ?", (oldest,)
-                        )
-                        self._conn.execute(
-                            "DELETE FROM sessions WHERE session_id = ?", (oldest,)
-                        )
+                        self._conn.execute("DELETE FROM messages WHERE session_id = ?", (oldest,))
+                        self._conn.execute("DELETE FROM sessions WHERE session_id = ?", (oldest,))
                         count -= 1
 
                 if not exists:

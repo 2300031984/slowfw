@@ -8,7 +8,6 @@ import sqlite3
 import stat
 import sys
 import threading
-import time
 
 import pytest
 
@@ -414,9 +413,7 @@ def test_legacy_store_save_stays_on_event_loop_thread():
     class RecordingInMemoryStore(InMemoryStore):
         def save(self, session_id, messages, *, expected_generation=None):
             save_threads.append(threading.get_ident())
-            return super().save(
-                session_id, messages, expected_generation=expected_generation
-            )
+            return super().save(session_id, messages, expected_generation=expected_generation)
 
     async def scenario():
         memory = RecordingInMemoryStore()
@@ -436,9 +433,7 @@ def test_sqlite_store_save_offloads_from_event_loop_thread(tmp_path):
     class RecordingSQLiteStore(SQLiteMemoryStore):
         def save(self, session_id, messages, *, expected_generation=None):
             save_threads.append(threading.get_ident())
-            return super().save(
-                session_id, messages, expected_generation=expected_generation
-            )
+            return super().save(session_id, messages, expected_generation=expected_generation)
 
     async def scenario():
         memory = RecordingSQLiteStore(tmp_path / "test.db")
@@ -464,9 +459,7 @@ def test_sqlite_store_save_does_not_block_event_loop(tmp_path):
         def save(self, session_id, messages, *, expected_generation=None):
             # Block until the test releases us, simulating slow SQLite I/O.
             gate.wait(timeout=5)
-            return super().save(
-                session_id, messages, expected_generation=expected_generation
-            )
+            return super().save(session_id, messages, expected_generation=expected_generation)
 
     async def scenario():
         memory = SlowSaveSQLiteStore(tmp_path / "test.db")
