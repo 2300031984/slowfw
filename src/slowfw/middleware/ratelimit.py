@@ -79,8 +79,9 @@ class RateLimitMiddleware:
         self.store = store or MemoryRateLimitStore()
         # Only a store without an async ``ahit`` lets this middleware stay on the
         # fully synchronous WSGI fast path.  A store with ``ahit`` (e.g. Redis)
-        # needs an event loop, so the plan must be async.
-        self.__slowfw_never_suspends__ = getattr(self.store, "ahit", None) is None
+        # needs an event loop, so the plan must be async.  Set this through
+        # ``__dict__`` so the attribute name is not name-mangled.
+        self.__dict__["__slowfw_never_suspends__"] = getattr(self.store, "ahit", None) is None
         #: Defaults to the client IP.  Override to bucket by API key or user.
         self.key = key or (lambda request: request.ip or "anonymous")
         self.skip = skip
