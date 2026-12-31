@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import sqlite3
 import stat
 import sys
 import threading
+import time
 
 import pytest
 
 from slowfw.ai import (
     Agent,
+    InMemoryStore,
     MemoryConflictError,
     Message,
     MockLLMProvider,
@@ -403,6 +406,100 @@ def test_agent_uses_generations_across_turns(tmp_path):
         assert contents == ["first question", "first reply", "second question", "second reply"]
     finally:
         memory.close()
+
+
+def test_legacy_store_save_stays_on_event_loop_thread():
+    save_threads: list[int] = []
+
+    class RecordingInMemoryStore(InMemoryStore):
+        def save(self, session_id, messages, *, expected_generation=None):
+            save_threads.append(threading.get_ident())
+            return super().save(
+                session_id, messages, expected_generation=expected_generation
+            )
+
+    async def scenario():
+        memory = RecordingInMemoryStore()
+        agent = Agent(provider=MockLLMProvider(responses=["reply"]), memory=memory)
+        result = await agent.run("hello", session_id="s1")
+        assert result.status == "completed"
+        return threading.get_ident(), memory
+
+    loop_thread, memory = asyncio.run(scenario())
+    assert save_threads == [loop_thread]
+    assert [m.content for m in memory.load("s1")] == ["hello", "reply"]
+
+
+def test_sqlite_store_save_offloads_from_event_loop_thread(tmp_path):
+    save_threads: list[int] = []
+
+    class RecordingSQLiteStore(SQLiteMemoryStore):
+        def save(self, session_id, messages, *, expected_generation=None):
+            save_threads.append(threading.get_ident())
+            return super().save(
+                session_id, messages, expected_generation=expected_generation
+            )
+
+    async def scenario():
+        memory = RecordingSQLiteStore(tmp_path / "test.db")
+        try:
+            assert memory.offload_safe is True
+            agent = Agent(provider=MockLLMProvider(responses=["reply"]), memory=memory)
+            result = await agent.run("hello", session_id="s1")
+            assert result.status == "completed"
+            assert memory.generation("s1") == 1
+            return threading.get_ident()
+        finally:
+            memory.close()
+
+    loop_thread = asyncio.run(scenario())
+    assert len(save_threads) == 1
+    assert save_threads[0] != loop_thread
+
+
+def test_sqlite_store_save_does_not_block_event_loop(tmp_path):
+    gate = threading.Event()
+
+    class SlowSaveSQLiteStore(SQLiteMemoryStore):
+        def save(self, session_id, messages, *, expected_generation=None):
+            # Block until the test releases us, simulating slow SQLite I/O.
+            gate.wait(timeout=5)
+            return super().save(
+                session_id, messages, expected_generation=expected_generation
+            )
+
+    async def scenario():
+        memory = SlowSaveSQLiteStore(tmp_path / "test.db")
+        try:
+            agent = Agent(provider=MockLLMProvider(responses=["reply"]), memory=memory)
+            ticks = 0
+            stop = False
+
+            async def ticker():
+                nonlocal ticks
+                while not stop:
+                    ticks += 1
+                    await asyncio.sleep(0.01)
+
+            task = asyncio.create_task(ticker())
+            try:
+                run_task = asyncio.create_task(agent.run("hello", session_id="s1"))
+                # Let the ticker run while save is blocked.
+                await asyncio.sleep(0.05)
+                gate.set()
+                result = await run_task
+            finally:
+                stop = True
+                await task
+            assert result.status == "completed"
+            assert memory.generation("s1") == 1
+            return ticks
+        finally:
+            memory.close()
+
+    ticks = asyncio.run(scenario())
+    # Offloading lets the ticker run while save is blocked.
+    assert ticks >= 1
 
 
 def test_top_level_import():
