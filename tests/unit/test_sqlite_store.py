@@ -502,6 +502,81 @@ def test_sqlite_store_save_does_not_block_event_loop(tmp_path):
     assert ticks >= 1
 
 
+def test_sqlite_store_load_with_generation_offloads_from_event_loop_thread(tmp_path):
+    load_threads: list[int] = []
+
+    class RecordingSQLiteStore(SQLiteMemoryStore):
+        def load_with_generation(self, session_id):
+            load_threads.append(threading.get_ident())
+            return super().load_with_generation(session_id)
+
+    async def scenario():
+        memory = RecordingSQLiteStore(tmp_path / "test.db")
+        try:
+            # Seed a turn so load has something to read.
+            memory.save("s1", [Message(role="user", content="hi")])
+            agent = Agent(provider=MockLLMProvider(responses=["reply"]), memory=memory)
+            result = await agent.run("hello", session_id="s1")
+            assert result.status == "completed"
+            return threading.get_ident()
+        finally:
+            memory.close()
+
+    loop_thread = asyncio.run(scenario())
+    assert len(load_threads) == 1
+    assert load_threads[0] != loop_thread
+
+
+def test_sqlite_store_load_offloads_from_event_loop_thread(tmp_path):
+    load_threads: list[int] = []
+
+    class LoadOnlySQLiteStore(SQLiteMemoryStore):
+        # Hide load_with_generation so the agent falls back to load().
+        load_with_generation = None  # type: ignore[assignment]
+
+        def load(self, session_id):
+            load_threads.append(threading.get_ident())
+            return super().load(session_id)
+
+    async def scenario():
+        memory = LoadOnlySQLiteStore(tmp_path / "test.db")
+        try:
+            memory.save("s1", [Message(role="user", content="hi")])
+            agent = Agent(provider=MockLLMProvider(responses=["reply"]), memory=memory)
+            result = await agent.run("hello", session_id="s1")
+            assert result.status == "completed"
+            return threading.get_ident()
+        finally:
+            memory.close()
+
+    loop_thread = asyncio.run(scenario())
+    assert len(load_threads) == 1
+    assert load_threads[0] != loop_thread
+
+
+def test_sqlite_store_clear_offloads_from_event_loop_thread(tmp_path):
+    clear_threads: list[int] = []
+
+    class RecordingSQLiteStore(SQLiteMemoryStore):
+        def clear(self, session_id):
+            clear_threads.append(threading.get_ident())
+            return super().clear(session_id)
+
+    async def scenario():
+        memory = RecordingSQLiteStore(tmp_path / "test.db")
+        try:
+            memory.save("s1", [Message(role="user", content="hi")])
+            agent = Agent(provider=MockLLMProvider(responses=["reply"]), memory=memory)
+            await agent.clear_session("s1")
+            return threading.get_ident()
+        finally:
+            memory.close()
+
+    loop_thread = asyncio.run(scenario())
+    assert len(clear_threads) == 1
+    assert clear_threads[0] != loop_thread
+
+
 def test_top_level_import():
     from slowfw import MemoryConflictError as MCE
     from slowfw import SQLiteMemoryStore as SMS

@@ -228,7 +228,7 @@ class Agent:
         messages: list[Message] = []
         if self.instructions:
             messages.append(Message(role="system", content=self.instructions))
-        if history:
+        if history is not None:
             messages.extend(history)
         elif session_id and self.memory is not None:
             messages.extend(self.memory.load(session_id))
@@ -293,6 +293,21 @@ class Agent:
             else:
                 self.memory.save(session_id, non_system)
 
+    async def clear_session(self, session_id: str) -> None:
+        """Clear persisted history for ``session_id``.
+
+        Offloaded to a worker thread for stores that declare themselves
+        offload-safe, mirroring :meth:`_save_memory`.
+        """
+        if self.memory is None:
+            return
+        if getattr(self.memory, "offload_safe", False):
+            from ..concurrency import run_in_threadpool
+
+            await run_in_threadpool(self.memory.clear, session_id)
+        else:
+            self.memory.clear(session_id)
+
     async def _execute_loop(
         self,
         prompt: str,
@@ -308,9 +323,21 @@ class Agent:
         loaded_generation: int | None = None
         if history is None and session_id and self.memory is not None:
             loader = getattr(self.memory, "load_with_generation", None)
+            offload_safe = getattr(self.memory, "offload_safe", False)
             if callable(loader):
-                loaded_history, loaded_generation = loader(session_id)
+                if offload_safe:
+                    from ..concurrency import run_in_threadpool
+
+                    loaded_history, loaded_generation = await run_in_threadpool(
+                        loader, session_id
+                    )
+                else:
+                    loaded_history, loaded_generation = loader(session_id)
                 history = loaded_history
+            elif offload_safe:
+                from ..concurrency import run_in_threadpool
+
+                history = await run_in_threadpool(self.memory.load, session_id)
         messages = self._build_initial_messages(prompt, session_id=session_id, history=history)
         tool_schemas = self.registry.to_openai_schemas()
         response_format = self._response_format()
@@ -608,6 +635,10 @@ class Agent:
                     error=f"Agent timed out after {self.timeout_seconds}s",
                 )
         return await coro
+
+    def clear_session_sync(self, session_id: str) -> None:
+        """Synchronous wrapper for :meth:`clear_session` (WSGI / script callers)."""
+        return run_coroutine_sync(self.clear_session(session_id))
 
     def run_sync(
         self,
