@@ -7,6 +7,7 @@ import types
 import pytest
 
 from slowfw import SlowAPI
+from slowfw.exceptions import ConfigurationError
 from slowfw.middleware import RateLimitMiddleware, RedisRateLimitStore
 
 
@@ -78,3 +79,24 @@ def test_redis_rate_limit_store_on_both_protocols(fake_redis, make_client) -> No
     assert second.status_code == 200
     assert third.status_code == 429
     assert third.headers.get("retry-after") is not None
+
+
+@pytest.mark.parametrize("timeout", [float("inf"), float("nan"), 0.0, -1.0])
+def test_redis_rate_limit_store_rejects_invalid_timeout(fake_redis, timeout) -> None:
+    with pytest.raises(ConfigurationError):
+        RedisRateLimitStore(timeout=timeout)
+
+
+def test_redis_rate_limit_store_fails_open_when_clock_unavailable(fake_redis) -> None:
+    store = RedisRateLimitStore()
+    fake_redis.time = lambda: (_ for _ in ()).throw(RuntimeError("no time"))
+    assert store.hit("client", 1, 60.0) == (0, 60.0)
+    assert fake_redis._data == {}
+
+
+def test_redis_rate_limit_store_isolates_windows_and_limits(fake_redis) -> None:
+    store = RedisRateLimitStore()
+    store.hit("client", 1, 60.0)
+    store.hit("client", 1, 60.00001)
+    store.hit("client", 2, 60.0)
+    assert len(fake_redis._data) == 3

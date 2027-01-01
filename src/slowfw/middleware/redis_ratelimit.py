@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-import time
+import math
 import uuid
 
 from ..exceptions import ConfigurationError
@@ -25,8 +25,8 @@ class RedisRateLimitStore:
         prefix: str = "slowfw:rl:",
         timeout: float = 1.0,
     ) -> None:
-        if timeout <= 0:
-            raise ConfigurationError("RedisRateLimitStore timeout must be positive.")
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ConfigurationError("RedisRateLimitStore timeout must be positive and finite.")
         try:
             import redis as _redis  # type: ignore[import-not-found]
         except ImportError as exc:  # pragma: no cover - optional dep
@@ -42,25 +42,31 @@ class RedisRateLimitStore:
         )
         self._prefix = prefix
 
-    def _now(self) -> float:
-        """Shared clock source: use Redis TIME when available, else local time."""
+    def _now(self) -> float | None:
+        """Shared clock source: use Redis TIME, or ``None`` when it is unavailable."""
         try:
             secs, micros = self._client.time()
             return float(secs) + float(micros) / 1_000_000.0
-        except Exception:
-            return time.time()
+        except Exception as exc:
+            logger.warning("Redis rate limit store clock unavailable; allowing request: %s", exc)
+            return None
 
     async def ahit(self, key: str, limit: int, window: float) -> tuple[int, float]:
         """Async variant that runs Redis I/O in a thread to avoid blocking the event loop."""
         import asyncio
+
         return await asyncio.to_thread(self.hit, key, limit, window)
 
     def hit(self, key: str, limit: int, window: float) -> tuple[int, float]:
         now = self._now()
+        if now is None:
+            # Without the shared clock, do not touch the sorted set: a local
+            # timestamp could prune valid history from other workers.
+            return 0, window
         cutoff = now - window
-        # Include the window in the key so policies with different windows do
-        # not prune each other's history.
-        redis_key = f"{self._prefix}{key}:{window:g}"
+        # Include the exact window and limit in the key so policies with
+        # different windows or limits do not prune each other's history.
+        redis_key = f"{self._prefix}{key}:{float(window)!r}:{limit}"
         member = f"{now}:{uuid.uuid4().hex}"
         try:
             pipe = self._client.pipeline()
