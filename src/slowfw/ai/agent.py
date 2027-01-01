@@ -306,13 +306,21 @@ class Agent:
             from ..concurrency import run_in_threadpool
 
             task = asyncio.create_task(run_in_threadpool(self.memory.clear, session_id))
-            try:
-                await task
-            except BaseException:
-                # Let the worker settle before propagating cancellation so a
-                # clear cannot delete history committed after the caller stops.
-                await task
-                raise
+            cancelled: asyncio.CancelledError | None = None
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError as exc:
+                    if task.cancelled():
+                        raise
+                    cancelled = exc
+                except Exception:
+                    break  # The worker failed; its error is handled below.
+            if cancelled is not None:
+                if not task.cancelled():
+                    task.exception()  # Mark any worker error as retrieved.
+                raise cancelled
+            task.result()
         else:
             self.memory.clear(session_id)
 

@@ -570,6 +570,38 @@ def test_sqlite_store_clear_offloads_from_event_loop_thread(tmp_path):
     assert clear_threads[0] != loop_thread
 
 
+def test_sqlite_store_clear_waits_for_worker_when_caller_cancelled(tmp_path):
+    started = threading.Event()
+    release = threading.Event()
+
+    class BlockingSQLiteStore(SQLiteMemoryStore):
+        def clear(self, session_id):
+            started.set()
+            release.wait(timeout=5)
+            return super().clear(session_id)
+
+    async def scenario():
+        memory = BlockingSQLiteStore(tmp_path / "test.db")
+        try:
+            memory.save("s1", [Message(role="user", content="hi")])
+            agent = Agent(provider=MockLLMProvider(responses=[]), memory=memory)
+            task = asyncio.create_task(agent.clear_session("s1"))
+            await asyncio.to_thread(started.wait, 2)
+            assert started.is_set()
+            task.cancel()
+            await asyncio.sleep(0.05)
+            assert not task.done()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert memory.load("s1") == []
+        finally:
+            release.set()
+            memory.close()
+
+    asyncio.run(scenario())
+
+
 def test_top_level_import():
     from slowfw import MemoryConflictError as MCE
     from slowfw import SQLiteMemoryStore as SMS
