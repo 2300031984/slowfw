@@ -338,23 +338,41 @@ class Agent:
         started = time.perf_counter()
         loaded_generation: int | None = None
         history_loaded = False
-        if history is None and session_id and self.memory is not None:
+        if session_id and self.memory is not None:
             loader = getattr(self.memory, "load_with_generation", None)
             offload_safe = getattr(self.memory, "offload_safe", False)
-            if callable(loader):
-                if offload_safe:
+            if history is None:
+                if callable(loader):
+                    if offload_safe:
+                        from ..concurrency import run_in_threadpool
+
+                        loaded_history, loaded_generation = await run_in_threadpool(
+                            loader, session_id
+                        )
+                    else:
+                        loaded_history, loaded_generation = loader(session_id)
+                    history = loaded_history
+                    history_loaded = True
+                elif offload_safe:
                     from ..concurrency import run_in_threadpool
 
-                    loaded_history, loaded_generation = await run_in_threadpool(loader, session_id)
-                else:
-                    loaded_history, loaded_generation = loader(session_id)
-                history = loaded_history
-                history_loaded = True
-            elif offload_safe:
-                from ..concurrency import run_in_threadpool
+                    history = await run_in_threadpool(self.memory.load, session_id)
+                    history_loaded = True
+            elif callable(loader):
+                generation_reader = getattr(self.memory, "generation", None)
+                if callable(generation_reader):
+                    if offload_safe:
+                        from ..concurrency import run_in_threadpool
 
-                history = await run_in_threadpool(self.memory.load, session_id)
-                history_loaded = True
+                        loaded_generation = await run_in_threadpool(generation_reader, session_id)
+                    else:
+                        loaded_generation = generation_reader(session_id)
+                elif offload_safe:
+                    from ..concurrency import run_in_threadpool
+
+                    _, loaded_generation = await run_in_threadpool(loader, session_id)
+                else:
+                    _, loaded_generation = loader(session_id)
         messages = self._build_initial_messages(
             prompt,
             session_id=session_id,

@@ -310,5 +310,6 @@ memory.close()
 - Database files are created and kept with owner-only (`0600`) permissions.
 - Use `generation(session_id)` and `save(..., expected_generation=gen)` for
   optimistic concurrency. A stale value raises `MemoryConflictError`.
-- `Agent` uses `load_with_generation()` when available, so concurrent turns
-  on the same session raise `MemoryConflictError` instead of losing history.
+- `Agent` uses `load_with_generation()` when it loads history (or `generation()`
+  when you supply `history`), so concurrent turns on the same session raise
+  `MemoryConflictError` instead of losing history.

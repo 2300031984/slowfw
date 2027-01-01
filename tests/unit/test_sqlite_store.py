@@ -390,6 +390,44 @@ def test_agent_detects_concurrent_turn_conflict(tmp_path):
         memory.close()
 
 
+def test_agent_detects_concurrent_turn_conflict_with_supplied_history(tmp_path):
+    path = tmp_path / "test.db"
+    memory = SQLiteMemoryStore(path)
+
+    class RacingProvider(MockLLMProvider):
+        def complete(self, messages, **kwargs):
+            other = SQLiteMemoryStore(path)
+            try:
+                _, gen = other.load_with_generation("s1")
+                other.save(
+                    "s1",
+                    [
+                        Message(role="user", content="earlier"),
+                        Message(role="assistant", content="from other turn"),
+                    ],
+                    expected_generation=gen,
+                )
+            finally:
+                other.close()
+            return super().complete(messages, **kwargs)
+
+    try:
+        memory.save(
+            "s1", [Message(role="user", content="earlier"), Message(role="assistant", content="ok")]
+        )
+        agent = Agent(provider=RacingProvider(responses=["reply"]), memory=memory)
+        history = [
+            Message(role="user", content="earlier"),
+            Message(role="assistant", content="ok"),
+        ]
+        with pytest.raises(MemoryConflictError):
+            agent.run_sync("hello", session_id="s1", history=history)
+        # The other writer's history is preserved, not overwritten.
+        assert memory.load("s1")[-1].content == "from other turn"
+    finally:
+        memory.close()
+
+
 def test_agent_uses_generations_across_turns(tmp_path):
     memory = SQLiteMemoryStore(tmp_path / "test.db")
     try:
@@ -454,9 +492,11 @@ def test_sqlite_store_save_offloads_from_event_loop_thread(tmp_path):
 
 def test_sqlite_store_save_does_not_block_event_loop(tmp_path):
     gate = threading.Event()
+    started = threading.Event()
 
     class SlowSaveSQLiteStore(SQLiteMemoryStore):
         def save(self, session_id, messages, *, expected_generation=None):
+            started.set()
             # Block until the test releases us, simulating slow SQLite I/O.
             gate.wait(timeout=5)
             return super().save(session_id, messages, expected_generation=expected_generation)
@@ -475,24 +515,30 @@ def test_sqlite_store_save_does_not_block_event_loop(tmp_path):
                     await asyncio.sleep(0.01)
 
             task = asyncio.create_task(ticker())
+            run_task = asyncio.create_task(agent.run("hello", session_id="s1"))
             try:
-                run_task = asyncio.create_task(agent.run("hello", session_id="s1"))
-                # Let the ticker run while save is blocked.
-                await asyncio.sleep(0.05)
-                gate.set()
+                wait_started = asyncio.get_running_loop().time()
+                try:
+                    await asyncio.wait_for(asyncio.to_thread(started.wait, 2), timeout=1.0)
+                    assert asyncio.get_running_loop().time() - wait_started < 1.0
+                    before = ticks
+                    await asyncio.sleep(0.1)
+                    assert ticks > before
+                finally:
+                    gate.set()
                 result = await run_task
             finally:
+                gate.set()
+                if not run_task.done():
+                    await asyncio.gather(run_task, return_exceptions=True)
                 stop = True
                 await task
             assert result.status == "completed"
             assert memory.generation("s1") == 1
-            return ticks
         finally:
             memory.close()
 
-    ticks = asyncio.run(scenario())
-    # Offloading lets the ticker run while save is blocked.
-    assert ticks >= 1
+    asyncio.run(scenario())
 
 
 def test_sqlite_store_load_with_generation_offloads_from_event_loop_thread(tmp_path):
