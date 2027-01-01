@@ -73,6 +73,11 @@ class InMemoryStore:
     ``max_messages == 0`` disables trimming entirely (all messages kept).
     ``max_messages < 0`` is rejected.
     ``clear(session_id)`` removes the session outright.
+
+    ``generation()`` returns an opaque token for optimistic concurrency checks.
+    Pass it as ``expected_generation`` to ``save()`` to reject stale writes
+    after an eviction or clear. Generation metadata stays bounded by
+    ``max_sessions``.
     """
 
     def __init__(self, *, max_messages: int = 100, max_sessions: int = 10_000) -> None:
@@ -82,13 +87,17 @@ class InMemoryStore:
             raise ValueError("max_sessions must be >= 1")
         self._sessions: dict[str, list[Message]] = {}
         self._generations: dict[str, int] = {}
+        self._next_generation = 0
+        self._absent_generation = 0
         self._lock = threading.Lock()
         self.max_messages = max_messages
         self.max_sessions = max_sessions
 
     def generation(self, session_id: str) -> int:
         with self._lock:
-            return self._generations.get(session_id, 0)
+            if session_id in self._sessions:
+                return self._generations[session_id]
+            return self._absent_generation
 
     def load(self, session_id: str) -> list[Message]:
         with self._lock:
@@ -113,21 +122,28 @@ class InMemoryStore:
         expected_generation: int | None = None,
     ) -> None:
         with self._lock:
-            current = self._generations.get(session_id, 0)
+            is_new = session_id not in self._sessions
+            current = self._absent_generation if is_new else self._generations[session_id]
             if expected_generation is not None and expected_generation != current:
-                # Session was cleared/modified since load; skip stale save.
+                # Session was cleared/modified/evicted since load; skip stale save.
                 return
-            if session_id not in self._sessions and len(self._sessions) >= self.max_sessions:
+            if is_new and len(self._sessions) >= self.max_sessions:
                 oldest = next(iter(self._sessions))
                 del self._sessions[oldest]
                 self._generations.pop(oldest, None)
+                # Retire the absent-session token so a stale save for the
+                # evicted session cannot match the empty slot again.
+                self._absent_generation -= 1
             self._sessions[session_id] = self._trim(list(messages), self.max_messages)
-            self._generations[session_id] = current + 1
+            self._next_generation += 1
+            self._generations[session_id] = self._next_generation
 
     def clear(self, session_id: str) -> None:
         with self._lock:
             self._sessions.pop(session_id, None)
-            self._generations[session_id] = self._generations.get(session_id, 0) + 1
+            self._generations.pop(session_id, None)
+            # Invalidate pending saves without adding metadata for absent IDs.
+            self._absent_generation -= 1
 
 
 @dataclass(slots=True)
