@@ -14,6 +14,7 @@ from slowfw.middleware import RateLimitMiddleware, RedisRateLimitStore
 class _FakePipe:
     def __init__(self, client: _FakeRedis) -> None:
         self._client = client
+        self._zrange_key: str | None = None
 
     def zremrangebyscore(self, *args, **kwargs) -> None:
         pass
@@ -30,8 +31,16 @@ class _FakePipe:
     def expire(self, *args, **kwargs) -> None:
         pass
 
+    def zrange(self, key: str, start: int, end: int, withscores: bool = False) -> None:
+        self._zrange_key = key
+
     def execute(self) -> list:
-        return [None, None, None, self._client._count, None]
+        oldest = []
+        if self._zrange_key is not None:
+            entries = sorted(self._client._data.get(self._zrange_key, []), key=lambda item: item[1])
+            if entries:
+                oldest = [entries[0]]
+        return [None, None, None, self._client._count, None, oldest]
 
 
 class _FakeRedis:

@@ -77,10 +77,11 @@ class RedisRateLimitStore:
             pipe.zremrangebyrank(redis_key, 0, -(limit + 2))
             pipe.zcard(redis_key)
             pipe.expire(redis_key, int(window) + 1)
+            pipe.zrange(redis_key, 0, 0, withscores=True)
             results = pipe.execute()
             count = int(results[3])
-            # seconds until oldest entry expires
-            oldest = self._client.zrange(redis_key, 0, 0, withscores=True)
+            # Seconds until oldest entry expires, read in the same pipeline as count.
+            oldest = results[5]
         except Exception as exc:
             # Fail open with a clear log instead of returning HTTP 500 when
             # Redis is unavailable; operators can monitor this warning.
