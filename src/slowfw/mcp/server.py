@@ -218,6 +218,8 @@ class MCPServer:
                 auth_token.encode("ascii")
             except UnicodeEncodeError as exc:
                 raise ConfigurationError("auth_token must be ASCII") from exc
+            if auth_token != auth_token.strip():
+                raise ConfigurationError("auth_token must not have leading or trailing whitespace")
         self.auth_token = auth_token
         self._auth_token_bytes = auth_token.encode("ascii") if auth_token is not None else None
         self._sessions: dict[str, _SessionState] = {}
@@ -598,21 +600,23 @@ class MCPServer:
         return "*" in self.allowed_origins or origin in self.allowed_origins
 
     def _authorized(self, request: Request) -> bool:
-        if self.auth_token is None:
+        expected = self._auth_token_bytes
+        if expected is None:
             return True
         auth = request.get("authorization") or ""
+        try:
+            auth.encode("ascii")
+        except UnicodeEncodeError:
+            # Reject non-ASCII values before whitespace normalization can hide
+            # characters such as non-breaking spaces.
+            return False
         parts = auth.split(None, 1)
         scheme = parts[0].lower() if parts else ""
         token = parts[1].strip() if len(parts) == 2 else ""
         if scheme != "bearer" or not token:
             return False
-        try:
-            provided = token.encode("ascii")
-        except UnicodeEncodeError:
-            # compare_digest raises TypeError on non-ASCII strings; treat as a
-            # malformed credential and reject with 401 instead of erroring.
-            return False
-        return hmac.compare_digest(provided, self._auth_token_bytes)
+        provided = token.encode("ascii")
+        return hmac.compare_digest(provided, expected)
 
     def mount(
         self,

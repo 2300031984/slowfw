@@ -701,6 +701,10 @@ class TestMCPServer:
             MCPServer(auth_token="")
         with pytest.raises(ConfigurationError):
             MCPServer(auth_token="s\u00e9cret")
+        with pytest.raises(ConfigurationError):
+            MCPServer(auth_token=" secret-token")
+        with pytest.raises(ConfigurationError):
+            MCPServer(auth_token="secret-token ")
         app = SlowAPI()
         mcp = MCPServer(name="auth-demo", auth_token="secret-token")
         app.mount_mcp(mcp, path="/mcp")
@@ -724,6 +728,12 @@ class TestMCPServer:
             ).status_code
             == 401
         )
+        # Non-ASCII whitespace must not be stripped into a valid credential.
+        for value in ("Bearer \u00a0secret-token", "Bearer secret-token\u00a0"):
+            assert (
+                client.post("/mcp", headers={"authorization": value}, json=payload).status_code
+                == 401
+            )
 
         good = {"authorization": "bearer secret-token"}
         ok = client.post("/mcp", headers=good, json=payload)

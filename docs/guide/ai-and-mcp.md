@@ -217,7 +217,7 @@ app = SlowAPI()
 app.use(
     CORSMiddleware(
         allow_origins=["https://app.example.com"],
-        allow_headers=["Mcp-Protocol-Version", "Mcp-Session-Id"],
+        allow_headers=["Mcp-Protocol-Version", "Mcp-Session-Id", "Authorization"],
         expose_headers=["Mcp-Session-Id"],
     )
 )
@@ -236,13 +236,13 @@ def inventory_status() -> dict[str, str]:
     return {"status": "ok"}
 
 app.mount_mcp(mcp, path="/mcp")
+```
 
 When `auth_token` is set, all HTTP requests to the MCP endpoints must include
 a `Authorization: Bearer <token>` header. Missing or invalid tokens receive a
 401 response with a `WWW-Authenticate: Bearer` challenge. The manifest
 endpoint (`/.well-known/mcp.json`) is also protected when authentication is
 configured.
-```
 
 List the exact origins your browser-based client uses, including the scheme
 and port when present. Requests without an `Origin` header are allowed for
